@@ -64,7 +64,7 @@ struct {
 /* 请求生命周期状态，按 request 指针（内核对象地址）跟踪 */
 struct rq_info {
 	__u64 t_v; /* V：VFS 读写入口时刻（无则 0） */
-	__u64 t_q; /* Q：submit_bio_noacct 时刻 */
+	__u64 t_q; /* Q：bio 入块层时刻 */
 	__u64 t_a; /* A：block_bio_remap 时刻 */
 	__u64 t_i; /* I：请求进入调度队列的时刻 */
 	__u64 t_d; /* D：blk_mq_start_request 时刻 */
@@ -75,17 +75,25 @@ struct rq_info {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
+	__uint(max_entries, MAX_TRACKED_REQUESTS);
 	__type(key, __u64);
 	__type(value, struct rq_info);
 } rq_map SEC(".maps");
+
+/* 一次下发只允许一个结束路径扣减；按 request 指针登记设备号。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_TRACKED_REQUESTS);
+	__type(key, __u64);
+	__type(value, __u32);
+} active_requests SEC(".maps");
 
 /* 已开始、尚未完成或重新排队的请求数，key = dev_t */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
 	__type(key, __u32);
-	__type(value, __u64);
+	__type(value, __s64);
 } inflight SEC(".maps");
 
 /* 统计直方图，按设备分桶 */
@@ -311,8 +319,7 @@ DEF_V_PROBE(vfs_iocb_iter_read, 0)
 DEF_V_PROBE(vfs_iocb_iter_write, 1)
 
 /* Q: bio 进入块层 */
-SEC("kprobe/submit_bio_noacct")
-int BPF_KPROBE(kp_submit_bio_noacct, struct bio *bio)
+static __always_inline int record_bio_queue(struct bio *bio)
 {
 	__u64 key = (__u64)bio;
 	struct bio_ts t = {}, *prev;
@@ -333,9 +340,66 @@ int BPF_KPROBE(kp_submit_bio_noacct, struct bio *bio)
 	return 0;
 }
 
+SEC("raw_tracepoint/block_bio_queue")
+int BPF_PROG(raw_block_bio_queue, struct bio *bio)
+{
+	return record_bio_queue(bio);
+}
+
+SEC("raw_tracepoint/block_bio_queue")
+int BPF_PROG(raw_block_bio_queue_legacy, struct request_queue *q, struct bio *bio)
+{
+	return record_bio_queue(bio);
+}
+
+SEC("kprobe/submit_bio_noacct")
+int BPF_KPROBE(kp_submit_bio_noacct, struct bio *bio)
+{
+	return record_bio_queue(bio);
+}
+
+/* block_split 在 bio_chain 后触发，拆出的 bio 的 bi_private 指向原 bio。 */
+static __always_inline int record_bio_split(struct bio *split)
+{
+	__u64 key = (__u64)split;
+	__u64 parent = (__u64)BPF_CORE_READ(split, bi_private);
+	struct bio_ts *t;
+
+	if (!parent)
+		return 0;
+	t = bpf_map_lookup_elem(&bio_ts, &parent);
+	if (t)
+		bpf_map_update_elem(&bio_ts, &key, t, BPF_ANY);
+	else
+		bpf_map_delete_elem(&bio_ts, &key);
+	return 0;
+}
+
+SEC("raw_tracepoint/block_split")
+int BPF_PROG(raw_block_split, struct bio *split)
+{
+	return record_bio_split(split);
+}
+
+SEC("raw_tracepoint/block_split")
+int BPF_PROG(raw_block_split_legacy, struct request_queue *q, struct bio *split)
+{
+	return record_bio_split(split);
+}
+
 /* 合入其他请求或未生成请求的 bio 也要清理。 */
 SEC("kprobe/bio_endio")
 int BPF_KPROBE(kp_bio_endio, struct bio *bio)
+{
+	__u64 key = (__u64)bio;
+
+	bpf_map_delete_elem(&bio_ts, &key);
+	return 0;
+}
+
+/* 链式完成可能在 bio_endio 内部迭代，原 bio 不会再次经过函数入口。 */
+SEC("kprobe/bio_uninit")
+int BPF_KPROBE(kp_bio_uninit, struct bio *bio)
 {
 	__u64 key = (__u64)bio;
 
@@ -362,12 +426,13 @@ int BPF_PROG(tp_block_bio_remap, struct bio *bio, dev_t dev, sector_t from)
 }
 
 /* 使用 request 中首个 bio 的时间戳。D 再试一次，以覆盖直发和入队后才关联到 bio 的请求。 */
-static __always_inline void link_bio(struct rq_info *info, struct request *rq)
+static __always_inline void link_bio(struct rq_info *info, struct request *rq,
+				     bool consume)
 {
 	__u64 key = (__u64)BPF_CORE_READ(rq, bio);
 	struct bio_ts *t;
 
-	if (!key || (info->t_q && info->t_a))
+	if (!key)
 		return;
 	t = bpf_map_lookup_elem(&bio_ts, &key);
 	if (!t)
@@ -378,6 +443,8 @@ static __always_inline void link_bio(struct rq_info *info, struct request *rq)
 	}
 	if (!info->t_a)
 		info->t_a = t->t_a;
+	if (consume)
+		bpf_map_delete_elem(&bio_ts, &key);
 }
 
 /* 请求可能从 I、S 或 D 开始。重试时保留同一个请求的早期时间戳。 */
@@ -404,7 +471,7 @@ static __always_inline int record_insert(struct request *rq)
 
 	if (info) {
 		info->t_i = bpf_ktime_get_ns();
-		link_bio(info, rq);
+		link_bio(info, rq, false);
 	}
 	return 0;
 }
@@ -430,28 +497,35 @@ int BPF_KPROBE(kp_blk_mq_insert_request, struct request *rq)
 }
 
 /* D: 块层开始下发。以设备为单位，在每次下发时采样总在途数。 */
-static __always_inline void start_inflight(struct rq_info *info)
+static __always_inline void start_inflight(__u64 key, struct rq_info *info)
 {
-	__u64 zero = 0, *n, depth;
-	__u32 rw = info->rw, bucket;
+	__s64 zero = 0, *n, depth;
+	__u32 dev = info->dev, rw = info->rw, bucket;
 	struct hists *h;
 
-	n = bpf_map_lookup_elem(&inflight, &info->dev);
+	n = bpf_map_lookup_elem(&inflight, &dev);
 	if (!n) {
-		bpf_map_update_elem(&inflight, &info->dev, &zero, BPF_NOEXIST);
-		n = bpf_map_lookup_elem(&inflight, &info->dev);
+		bpf_map_update_elem(&inflight, &dev, &zero, BPF_NOEXIST);
+		n = bpf_map_lookup_elem(&inflight, &dev);
 		if (!n)
 			return;
 	}
-	/* 兼容仅支持 XADD 的内核。读回值是并发下发时的瞬时采样。 */
+	/* 先加计数，再发布记录。发布失败要撤销本次加计数。 */
 	__sync_fetch_and_add(n, 1);
+	if (bpf_map_update_elem(&active_requests, &key, &dev, BPF_NOEXIST)) {
+		__sync_fetch_and_add(n, -1);
+		return;
+	}
+	/* 兼容仅支持 XADD 的内核，读回值是并发下发时的瞬时采样。 */
 	depth = *n;
-	h = get_device_hist(info->dev);
+	if (depth <= 0 || depth > MAX_TRACKED_REQUESTS)
+		return;
+	h = get_device_hist(dev);
 	if (!h)
 		return;
 	if (rw >= N_RW)
 		rw = N_RW - 1;
-	if (depth && depth <= DEPTH_LINEAR_BUCKETS)
+	if (depth <= DEPTH_LINEAR_BUCKETS)
 		bucket = depth - 1;
 	else
 		bucket = DEPTH_LINEAR_BUCKETS - DEPTH_LOG_BASE + log2_u64(depth);
@@ -463,13 +537,19 @@ static __always_inline void start_inflight(struct rq_info *info)
 		h->depth_max[rw] = depth;
 }
 
-static __always_inline void end_inflight(struct rq_info *info)
+static __always_inline void end_inflight(__u64 key)
 {
-	__u64 *n;
+	__u32 *active = bpf_map_lookup_elem(&active_requests, &key);
+	__u32 dev;
+	__s64 *n;
 
-	if (!info->t_d)
+	if (!active)
 		return;
-	n = bpf_map_lookup_elem(&inflight, &info->dev);
+	dev = *active;
+	/* 多个结束路径命中同一请求时，只有成功删除记录的一方扣减。 */
+	if (bpf_map_delete_elem(&active_requests, &key))
+		return;
+	n = bpf_map_lookup_elem(&inflight, &dev);
 	if (n)
 		__sync_fetch_and_add(n, -1);
 }
@@ -482,9 +562,9 @@ int BPF_KPROBE(kp_blk_mq_start_request, struct request *rq)
 
 	if (!info)
 		return 0;
-	link_bio(info, rq);
+	link_bio(info, rq, true);
 	if (!info->t_d)
-		start_inflight(info);
+		start_inflight((__u64)rq, info);
 	info->t_d = now;
 	return 0;
 }
@@ -494,8 +574,8 @@ static __always_inline int record_requeue(struct request *rq)
 	__u64 key = (__u64)rq;
 	struct rq_info *info = bpf_map_lookup_elem(&rq_map, &key);
 
+	end_inflight(key);
 	if (info) {
-		end_inflight(info);
 		info->t_d = 0;
 		info->t_s = 0;
 	}
@@ -547,7 +627,7 @@ static __always_inline int record_complete(struct request *rq)
 	if (!info)
 		return 0;
 	now = bpf_ktime_get_ns();
-	end_inflight(info);
+	end_inflight(key);
 
 	/* 一次算全 9 阶段耗时；0=该阶段不可用 */
 	{
@@ -665,11 +745,7 @@ SEC("kprobe/blk_mq_free_request")
 int BPF_KPROBE(kp_blk_mq_free_request, struct request *rq)
 {
 	__u64 key = (__u64)rq;
-	struct rq_info *info = bpf_map_lookup_elem(&rq_map, &key);
-
-	if (info) {
-		end_inflight(info);
-		bpf_map_delete_elem(&rq_map, &key);
-	}
+	end_inflight(key);
+	bpf_map_delete_elem(&rq_map, &key);
 	return 0;
 }

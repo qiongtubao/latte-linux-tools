@@ -62,7 +62,8 @@ static inline int bpf_map__get_next_key(struct bpf_map *map, const void *key,
 #define MAX_DEVS 64
 
 /* BTF 回调原型有一个额外的前置 data 参数，raw tracepoint 上下文没有它。 */
-static int trace_request_arg(const struct btf *btf, const char *type)
+static int trace_arg(const struct btf *btf, const char *type,
+		     const char *pointee_name, int trailing)
 {
 	const struct btf_type *proto, *arg, *pointee;
 	int id, nargs;
@@ -79,7 +80,7 @@ static int trace_request_arg(const struct btf *btf, const char *type)
 	proto = btf__type_by_id(btf, arg->type);
 	if (!btf_is_func_proto(proto))
 		return -1;
-	nargs = btf_vlen(proto);
+	nargs = btf_vlen(proto) - trailing;
 	if (nargs != 2 && nargs != 3)
 		return -1;
 	arg = btf__type_by_id(btf, btf_params(proto)[nargs - 1].type);
@@ -87,7 +88,7 @@ static int trace_request_arg(const struct btf *btf, const char *type)
 		return -1;
 	pointee = btf__type_by_id(btf, arg->type);
 	if (!btf_is_struct(pointee) ||
-	    strcmp(btf__name_by_offset(btf, pointee->name_off), "request"))
+	    strcmp(btf__name_by_offset(btf, pointee->name_off), pointee_name))
 		return -1;
 	return nargs - 2;
 }
@@ -481,7 +482,7 @@ static void print_device_report(const struct hists *prev, const struct hists *cu
 			continue;
 		printf("--- %s ---\n", rw_names[rw]);
 		printf("%-5s %-20s %8s %10s %10s %10s %10s\n", "STAGE", "说明",
-		       "COUNT", "AVG(us)", "P50(us)", "P99(us)", "MAX(us)");
+		       "COUNT", "AVG(us)", "P50(us)", "P99(us)", "MAX上界(us)");
 		for (int s = 0; s < N_STAGES; s++) {
 			unsigned long long n =
 				cur->count[rw][s] > prev->count[rw][s]
@@ -505,7 +506,7 @@ static void print_device_report(const struct hists *prev, const struct hists *cu
 			       stage_names[s], stage_desc[s], n,
 			       (double)tn / n / 1000.0, percentile(buckets, n * 0.5),
 			       percentile(buckets, n * 0.99),
-			       (double)(1ULL << (bmax + 1)) / 1000.0);
+			       (double)(1ULL << bmax) * 2.0 / 1000.0);
 		}
 		{
 			unsigned long long dsum = cur->depth_sum[rw] -
@@ -539,8 +540,9 @@ int main(int argc, char **argv)
 	int err;
 	bool have_remap = false;
 	struct btf *btf;
-	int insert_arg = -1, requeue_arg = -1;
+	int insert_arg = -1, requeue_arg = -1, queue_arg = -1, split_arg = -1;
 	const char *insert_probe, *complete_probe = "block_rq_complete";
+	const char *queue_probe = "block_bio_queue";
 	struct ring_buffer *rb;
 	int mode_armed = 0;
 	__u64 top_thresh = 0;
@@ -586,8 +588,10 @@ int main(int argc, char **argv)
 	btf = libbpf_find_kernel_btf();
 #endif
 	if (!libbpf_get_error(btf)) {
-		insert_arg = trace_request_arg(btf, "btf_trace_block_rq_insert");
-		requeue_arg = trace_request_arg(btf, "btf_trace_block_rq_requeue");
+		insert_arg = trace_arg(btf, "btf_trace_block_rq_insert", "request", 0);
+		requeue_arg = trace_arg(btf, "btf_trace_block_rq_requeue", "request", 0);
+		queue_arg = trace_arg(btf, "btf_trace_block_bio_queue", "bio", 0);
+		split_arg = trace_arg(btf, "btf_trace_block_split", "bio", 1);
 		have_remap = (LIBBPF_MAJOR_VERSION > 0 || LIBBPF_MINOR_VERSION >= 7) &&
 			     btf__find_by_name_kind(btf, "btf_trace_block_bio_remap",
 						    BTF_KIND_TYPEDEF) > 0;
@@ -604,6 +608,12 @@ int main(int argc, char **argv)
 				  requeue_arg == 0);
 	bpf_program__set_autoload(skel->progs.raw_block_rq_requeue_legacy,
 				  requeue_arg == 1);
+	bpf_program__set_autoload(skel->progs.raw_block_bio_queue,
+				  queue_arg == 0);
+	bpf_program__set_autoload(skel->progs.raw_block_bio_queue_legacy,
+				  queue_arg == 1);
+	bpf_program__set_autoload(skel->progs.raw_block_split, split_arg == 0);
+	bpf_program__set_autoload(skel->progs.raw_block_split_legacy, split_arg == 1);
 	err = nvme_latency_bpf__load(skel);
 	if (err) {
 		fprintf(stderr, "load: %s\n", strerror(-err));
@@ -634,6 +644,25 @@ int main(int argc, char **argv)
 		}
 		complete_probe = "blk_mq_end_request";
 	}
+	err = -EOPNOTSUPP;
+	if (queue_arg == 0)
+		err = attach_prog(skel->progs.raw_block_bio_queue,
+				  &skel->links.raw_block_bio_queue);
+	else if (queue_arg == 1)
+		err = attach_prog(skel->progs.raw_block_bio_queue_legacy,
+				  &skel->links.raw_block_bio_queue_legacy);
+	if (err) {
+		fprintf(stderr, "block_bio_queue 挂载不可用 (%s)，尝试 submit_bio_noacct\n",
+			strerror(-err));
+		err = attach_prog(skel->progs.kp_submit_bio_noacct,
+				  &skel->links.kp_submit_bio_noacct);
+		if (err) {
+			fprintf(stderr, "submit_bio_noacct 挂载失败: %s\n",
+				strerror(-err));
+			goto fail;
+		}
+		queue_probe = "submit_bio_noacct";
+	}
 	insert_probe = attach_insert(skel, insert_arg);
 	/* 将挂载返回的 link 交给 skeleton，退出时统一释放。 */
 	for (int i = 0; i < skel->skeleton->prog_cnt; i++) {
@@ -644,6 +673,9 @@ int main(int argc, char **argv)
 
 		if (!bpf_program__autoload(p) ||
 		    !strncmp(name, "kp_v_", 5) || !strncmp(name, "krp_v_", 6) ||
+		    p == skel->progs.raw_block_bio_queue ||
+		    p == skel->progs.raw_block_bio_queue_legacy ||
+		    p == skel->progs.kp_submit_bio_noacct ||
 		    p == skel->progs.raw_block_rq_complete ||
 		    p == skel->progs.kp_blk_mq_end_request ||
 		    p == skel->progs.raw_block_rq_insert ||
@@ -655,6 +687,9 @@ int main(int argc, char **argv)
 			continue;
 		if (p == skel->progs.tp_block_bio_remap ||
 		    p == skel->progs.kp_blk_mq_free_request ||
+		    p == skel->progs.kp_bio_uninit ||
+		    p == skel->progs.raw_block_split ||
+		    p == skel->progs.raw_block_split_legacy ||
 		    p == skel->progs.raw_block_rq_requeue ||
 		    p == skel->progs.raw_block_rq_requeue_legacy ||
 		    !strncmp(name, "kp_s_", 5)) {
@@ -670,10 +705,12 @@ int main(int argc, char **argv)
 	if (!skel->links.raw_block_rq_requeue &&
 	    !skel->links.raw_block_rq_requeue_legacy)
 		fprintf(stderr, "block_rq_requeue 未挂载，在途计数将保留到请求完成\n");
-	printf("已挂载: submit_bio_noacct(Q)%s blk_mq_start_request(D) "
+	if (!skel->links.raw_block_split && !skel->links.raw_block_split_legacy)
+		fprintf(stderr, "block_split 未挂载，拆分后的 bio 可能缺少 Q 时间戳\n");
+	printf("已挂载: %s(Q)%s blk_mq_start_request(D) "
 	       "%s(C)，I 阶段: %s\n"
 	       "每 %d 秒输出一次区间统计（按设备分节），Ctrl-C 退出\n",
-	       skel->links.tp_block_bio_remap ? " block_bio_remap(A)" : "",
+	       queue_probe, skel->links.tp_block_bio_remap ? " block_bio_remap(A)" : "",
 	       complete_probe, insert_probe,
 	       env.interval);
 	if (env.mode == 1)
@@ -699,7 +736,7 @@ int main(int argc, char **argv)
 		have = bpf_map__get_next_key(skel->maps.hists, NULL, &next,
 					     sizeof(next));
 		while (!have && n_seen < MAX_DEVS) {
-			__u64 n = 0;
+			__s64 n = 0;
 			char name[256];
 
 			bpf_map__lookup_elem(skel->maps.hists, &next,
@@ -709,9 +746,12 @@ int main(int argc, char **argv)
 			bpf_map__lookup_elem(skel->maps.inflight, &next,
 					     sizeof(next), &n, sizeof(n), 0);
 			dev_name(next, name, sizeof(name));
-			printf("  %s(%u:%u): inflight=%llu", name,
-			       next >> 20, next & 0xfffff,
-			       (unsigned long long)n);
+			printf("  %s(%u:%u): inflight=", name,
+			       next >> 20, next & 0xfffff);
+			if (n < 0 || n > MAX_TRACKED_REQUESTS)
+				printf("无效");
+			else
+				printf("%lld", n);
 			n_seen++;
 			key = next;
 			have = bpf_map__get_next_key(skel->maps.hists, &key,

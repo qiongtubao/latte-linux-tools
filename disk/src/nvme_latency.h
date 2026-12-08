@@ -4,6 +4,7 @@
 #define NVME_LATENCY_H
 
 #define N_STAGES 9
+#define MAX_TRACKED_REQUESTS 65536
 #define N_BUCKETS 64 /* log2(ns)，桶 [2^b, 2^(b+1)) */
 #define DEPTH_LINEAR_BUCKETS 32 /* 深度 1..32 精确分桶，以上按 log2 */
 #define DEPTH_LOG_BASE 5 /* log2(DEPTH_LINEAR_BUCKETS) */
