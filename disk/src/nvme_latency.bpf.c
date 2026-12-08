@@ -192,25 +192,59 @@ static __always_inline __u32 rw_of(__u32 cmd_flags)
 	return 2;
 }
 
-/* 设备号解析：新式块层布局（>=5.12）里 request->part / bio->bi_bdev 都指向
- * struct block_device，其 bd_dev 就是编码好的 dev_t（major<<20|minor），
- * 旧式字段 rq_disk/bi_disk/bi_partno 在新内核已删除 */
+/* 用 CO-RE 类型变体声明两套字段，使任一布局的 vmlinux.h 都能编译。 */
+struct bio___bdev {
+	struct block_device *bi_bdev;
+} __attribute__((preserve_access_index));
+
+struct bio___disk {
+	struct gendisk *bi_disk;
+} __attribute__((preserve_access_index));
+
+struct request___bdev {
+	struct block_device *part;
+} __attribute__((preserve_access_index));
+
+struct request___disk {
+	struct gendisk *rq_disk;
+} __attribute__((preserve_access_index));
+
 static __always_inline __u32 dev_of_bdev(struct block_device *bdev)
 {
 	return (__u32)BPF_CORE_READ(bdev, bd_dev);
 }
-static __always_inline __u32 dev_of_disk(struct gendisk *disk, __u32 partno)
+
+static __always_inline __u32 dev_of_disk(struct gendisk *disk)
 {
 	if (!disk)
 		return 0;
-	return (__u32)((BPF_CORE_READ(disk, major) << 20) |
-		       (BPF_CORE_READ(disk, first_minor) + partno));
+	return ((__u32)BPF_CORE_READ(disk, major) << 20) |
+	       (__u32)BPF_CORE_READ(disk, first_minor);
+}
+
+static __always_inline __u32 dev_of_bio(struct bio *bio)
+{
+	struct bio___bdev *bdev_bio = (void *)bio;
+	struct bio___disk *disk_bio = (void *)bio;
+
+	if (bpf_core_field_exists(bdev_bio->bi_bdev))
+		return dev_of_bdev(BPF_CORE_READ(bdev_bio, bi_bdev));
+
+	/* 旧块层的 bio_dev() 使用整盘设备号，与 rq_disk 一致。 */
+	return dev_of_disk(BPF_CORE_READ(disk_bio, bi_disk));
 }
 
 static __always_inline __u32 dev_of_rq(struct request *rq)
 {
-	/* 旧式 request 自带 rq_disk；分区请求归到整盘统计 */
-	return dev_of_bdev(BPF_CORE_READ(rq, part));
+	struct request___bdev *bdev_rq = (void *)rq;
+	struct request___disk *disk_rq = (void *)rq;
+	struct bio___bdev *bio = 0;
+
+	/* 两种布局都有 request.part，旧布局的 part 指向 hd_struct。 */
+	if (bpf_core_field_exists(bio->bi_bdev))
+		return dev_of_bdev(BPF_CORE_READ(bdev_rq, part));
+
+	return dev_of_disk(BPF_CORE_READ(disk_rq, rq_disk));
 }
 
 /* V: VFS 层读写入口，记每任务时间戳（可选挂载，符号缺失跳过） */
@@ -239,7 +273,7 @@ int BPF_KPROBE(kp_submit_bio_noacct, struct bio *bio)
 	__u32 pid = (u32)bpf_get_current_pid_tgid();
 	__u64 *v;
 
-	k.dev = dev_of_bdev(BPF_CORE_READ(bio, bi_bdev));
+	k.dev = dev_of_bio(bio);
 	k.sector = BPF_CORE_READ(bio, bi_iter.bi_sector);
 	k.bytes = BPF_CORE_READ(bio, bi_iter.bi_size);
 	k.rw = rw_of(BPF_CORE_READ(bio, bi_opf) & REQ_OP_MASK);
@@ -261,7 +295,7 @@ int BPF_PROG(tp_block_bio_remap, struct bio *bio, dev_t dev, sector_t from)
 	struct bio_ts *t;
 	__u64 now = bpf_ktime_get_ns();
 
-	k.dev = dev_of_bdev(BPF_CORE_READ(bio, bi_bdev));
+	k.dev = dev_of_bio(bio);
 	k.sector = BPF_CORE_READ(bio, bi_iter.bi_sector);
 	k.bytes = BPF_CORE_READ(bio, bi_iter.bi_size);
 	k.rw = rw_of(BPF_CORE_READ(bio, bi_opf) & REQ_OP_MASK);
