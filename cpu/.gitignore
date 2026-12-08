@@ -1,0 +1,38 @@
+# autotools
+autom4te.cache/
+aclocal.m4
+configure
+config.h
+config.h.in
+config.log
+config.status
+config.guess
+config.sub
+compile
+depcomp
+install-sh
+ltmain.sh
+missing
+Makefile
+Makefile.in
+m4/libtool.m4
+*.dirstamp
+.deps/
+build-aux/
+
+# 构建产物(全部在 build/, vmlinux.h 为构建期生成不入库)
+build/
+libcommon.a
+*.o
+*.a
+
+# 旧 Makefile 时代产物
+cpu_switch
+cpu_usage
+softirq_dist
+numa_topo
+runqlat
+cpufreq
+src/*.o
+src/*.skel.h
+src/vmlinux.h
