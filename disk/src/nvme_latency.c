@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // nvme_latency: 多块盘一起监控，周期打印各设备 I/O 阶段延迟与队列深度
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include <argp.h>
 #include <dirent.h>
 #include <errno.h>
@@ -542,7 +545,11 @@ int main(int argc, char **argv)
 	skel->rodata->filter_all = n_targets == 0;
 	if (n_targets)
 		printf("只统计 %d 个设备\n", n_targets);
+#ifdef HAVE_BTF__LOAD_VMLINUX_BTF
 	btf = btf__load_vmlinux_btf();
+#else
+	btf = libbpf_find_kernel_btf();
+#endif
 	if (!libbpf_get_error(btf)) {
 		insert_arg = insert_request_arg(btf);
 		have_remap = (LIBBPF_MAJOR_VERSION > 0 || LIBBPF_MINOR_VERSION >= 7) &&

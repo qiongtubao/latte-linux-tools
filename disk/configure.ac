@@ -88,7 +88,8 @@ fi
 PKG_CHECK_MODULES([LIBBPF],[libbpf >= 0.6],[],[
 	# 无 pkg-config 或版本太老: 直接查头文件+库
 	AC_CHECK_HEADER([bpf/libbpf.h],[],[AC_MSG_ERROR([缺 libbpf 头文件: apt install libbpf-dev / dnf install libbpf-devel])])
-	AC_CHECK_HEADER([bpf/bpf_helpers.h],[],[AC_MSG_ERROR([缺 bpf_helpers.h(libbpf 头文件包)])])
+	AC_CHECK_HEADER([bpf/bpf_helpers.h],[],[AC_MSG_ERROR([缺 bpf_helpers.h(libbpf 头文件包)])],
+		[[#include <linux/types.h>]])
 	AC_CHECK_LIB([bpf],[bpf_object__open],[],[AC_MSG_ERROR([缺 libbpf 库])])
 	LIBBPF_LIBS="-lbpf"
 	LIBBPF_CFLAGS=""
@@ -113,6 +114,9 @@ AC_CHECK_DECL([bpf_map_update_elem],
 AC_CHECK_HEADER([elf.h],[],[AC_MSG_ERROR([缺 elf.h(elfutils-libelf-devel)])])
 AC_CHECK_LIB([elf],[elf_memory],[],[AC_MSG_ERROR([缺 libelf: apt install libelf-dev / dnf install elfutils-libelf-devel])])
 AC_CHECK_LIB([z],[uncompress],[],[AC_MSG_ERROR([缺 zlib: apt install zlib1g-dev / dnf install zlib-devel])])
+
+# libbpf 0.5 起提供新版内核 BTF 加载接口。
+AC_CHECK_FUNCS([btf__load_vmlinux_btf])
 
 # ---------- 内核 BTF(vmlinux.h 由 bpftool 从它生成) ----------
 AC_ARG_WITH([vmlinux-btf],
