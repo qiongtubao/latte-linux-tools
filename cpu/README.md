@@ -45,10 +45,12 @@ sudo ./cpu_usage -i 5 -n 10
 ```
 
 查指定进程的函数热点时，把 PID 传给 `perf_hotspots.sh`。脚本用系统的
-`perf` 采样 10 秒，按函数自身的 CPU 采样占比排序，显示 0.1% 及以上的函数。
+`perf` 采样，默认 10 秒，可用 `-t 秒数` 指定时长。输出按函数自身的 CPU
+采样占比排序，显示 0.1% 及以上的函数。
 
 ```sh
 sudo ./perf_hotspots.sh 1234
+sudo ./perf_hotspots.sh -t 60 1234
 ```
 
 ## 3. runqlat — 调度延迟（唤醒 → 上 CPU）
