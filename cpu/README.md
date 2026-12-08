@@ -59,9 +59,9 @@ sudo ./perf_hotspots.sh -t 60 1234
 sudo ./cpu_collect.sh -t 30
 ```
 
-默认采集 10 秒。先看输出目录里的 `summary.txt`，对比最忙的核、系统态、
-软中断、I/O 等待和 steal，再用 `pidstat.txt` 定位进程和线程，用
-`perf-report.txt` 看它们的热点函数。需要追调用栈时可用
+默认采集 10 秒。终端和 `summary.txt` 会列出最忙的核、软中断分类的窗口次数
+和每秒速率，以及全机 perf 热点前 25 条。完整热点报告见 `perf-report.txt`，
+进程和线程的采样记录见 `pidstat.txt`。需要追调用栈时可用
 `perf report -i <输出目录>/perf.data`。如果缺少 sysstat 或 perf 权限，
 `status.txt` 会列出缺失项，内核计数器快照仍会保留。
 

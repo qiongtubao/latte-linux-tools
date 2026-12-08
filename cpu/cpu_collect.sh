@@ -97,12 +97,14 @@ snapshot after
 
 capture_status mpstat "$mpstat_pid" > "$out/status.txt"
 capture_status pidstat "$pidstat_pid" >> "$out/status.txt"
+perf_report_ok=no
 if [ -z "$perf_pid" ]; then
 	printf 'perf 跳过，命令不可用\n' >> "$out/status.txt"
 elif wait "$perf_pid"; then
 	if perf report --stdio --stdio-color=never --no-children \
 		--sort=comm,dso,symbol --percent-limit=0.1 -i "$out/perf.data" \
 		> "$out/perf-report.txt" 2> "$out/perf-report.err"; then
+		perf_report_ok=yes
 		printf 'perf 已采集，函数排行见 perf-report.txt，原始调用栈见 perf.data\n' >> "$out/status.txt"
 	else
 		printf 'perf 生成报告失败，详见 perf-report.err\n' >> "$out/status.txt"
@@ -156,6 +158,23 @@ awk '
 			else if (elapsed>0 && $2>=start[$1]) printf "%-8s %.1f\n", $1, ($2-start[$1])/elapsed
 		}
 	' "$out/before.stat" "$out/after.stat"
+	if [ -s "$out/before.softirqs" ] && [ -s "$out/after.softirqs" ]; then
+		printf '\n软中断分类（采集窗口，按次数排序）\n'
+		printf '%12s %12s  %s\n' '次数' '次/秒' '类型'
+		awk -v elapsed="$elapsed" '
+			$1 !~ /:$/ { next }
+			{
+				total=0
+				for (i=2; i<=NF; i++) total+=$i
+			}
+			NR == FNR { start[$1]=total; next }
+			elapsed>0 && $1 in start && total>=start[$1] {
+				count=total-start[$1]
+				sub(/:$/, "", $1)
+				printf "%12.0f %12.1f  %s\n", count, count/elapsed, $1
+			}
+		' "$out/before.softirqs" "$out/after.softirqs" | sort -k1,1nr
+	fi
 	printf '\n采样结束时的资源压力（PSI avg10/60/300 为滚动值）\n'
 	for resource in cpu io memory; do
 		if [ -s "$out/after.$resource" ]; then
@@ -163,6 +182,17 @@ awk '
 			cat "$out/after.$resource"
 		fi
 	done
+	if [ "$perf_report_ok" = yes ]; then
+		printf '\n全机 perf 热点前 25 条（函数自身采样占比）\n'
+		awk '
+			/^#[[:space:]]+(Overhead|Self)[[:space:]]/ { print }
+			/^[[:space:]]*[0-9]+([.][0-9]+)?%[[:space:]]/ {
+				print
+				if (++rows == 25) exit
+			}
+			END { if (!rows) print "没有达到 0.1% 的热点条目" }
+		' "$out/perf-report.txt"
+	fi
 	printf '\n采集状态\n'
 	cat "$out/status.txt"
 	printf '\n结果目录 %s\n' "$out"
