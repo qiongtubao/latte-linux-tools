@@ -5,8 +5,7 @@
  * 支持 -p 进程过滤(公共组件 filter.bpf.h): 只统计目标任务的 on-CPU。
  */
 #include "vmlinux.h"
-#include <bpf/bpf_helpers.h>
-#include <bpf/bpf_tracing.h>
+#include "common/compat.bpf.h"
 
 /* 与内核版本无关的容量上限 */
 #define MAX_CPU 512

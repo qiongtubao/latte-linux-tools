@@ -52,7 +52,7 @@ LDADD = libcommon.a $(LIBBPF_LIBS)
 # ---------- BPF 侧(生成物隔离在 build/, 不入 dist) ----------
 BPF_SRC = src/cpu_switch.bpf.c src/cpu_usage.bpf.c src/softirq_dist.bpf.c \
 	src/numa_topo.bpf.c src/runqlat.bpf.c src/cpufreq.bpf.c
-EXTRA_DIST = $(BPF_SRC) src/common/filter.bpf.h autogen.sh README.md
+EXTRA_DIST = $(BPF_SRC) src/common/compat.bpf.h src/common/filter.bpf.h autogen.sh README.md
 
 BUILD = build
 
@@ -69,7 +69,7 @@ $(BUILD)/vmlinux.h: $(escaped_btf) Makefile | $(BUILD)/stamp
 	$(BPFTOOL) btf dump file "$(VMLINUX_BTF)" format c > $@
 
 $(BUILD)/%.bpf.o: $(srcdir)/src/%.bpf.c $(BUILD)/vmlinux.h \
-		$(srcdir)/src/common/filter.bpf.h Makefile | $(BUILD)/stamp
+		$(srcdir)/src/common/compat.bpf.h $(srcdir)/src/common/filter.bpf.h Makefile | $(BUILD)/stamp
 	@echo "  BPF      $@"
 	$(CLANG) $(BPFCFLAGS) -c $< -o $@
 

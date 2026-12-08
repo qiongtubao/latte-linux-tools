@@ -7,8 +7,7 @@
  * 自 2.6.38 起布局未变, 跨版本安全。
  */
 #include "vmlinux.h"
-#include <bpf/bpf_helpers.h>
-#include <bpf/bpf_tracing.h>
+#include "common/compat.bpf.h"
 
 #define MAX_CPU 512
 #define MAX_FREQ 256

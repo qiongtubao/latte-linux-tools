@@ -5,8 +5,7 @@
  * 全机事件, 无进程维度, 不接 -p 过滤。
  */
 #include "vmlinux.h"
-#include <bpf/bpf_helpers.h>
-#include <bpf/bpf_tracing.h>
+#include "common/compat.bpf.h"
 
 #define NR_SOFTIRQ 16		/* 内核 softirq 向量数上限 */
 #define MAX_CPU 512

@@ -73,8 +73,7 @@ cat > conftest-cpu.bpf.c <<'_ACEOF'
 #error Clang CO-RE support required
 #endif
 #include "conftest-vmlinux.h"
-#include <bpf/bpf_helpers.h>
-#include <bpf/bpf_tracing.h>
+#include "common/compat.bpf.h"
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -99,8 +98,8 @@ _ACEOF
 cpu_clang_candidates="clang clang-23 clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang-15 clang-14 clang-13 clang-12 clang-11 clang-10"
 cpu_try_clang () {
 	"[$]1" -O2 -g -target "$BPF_TARGET" -mcpu="$BPF_CPU" \
-		-D__TARGET_ARCH_$BPF_ARCH $LIBBPF_CFLAGS -c conftest-cpu.bpf.c \
-		-o conftest-cpu.bpf.o >&AS_MESSAGE_LOG_FD 2>&1
+		-I"$srcdir/src" -D__TARGET_ARCH_$BPF_ARCH $LIBBPF_CFLAGS -c conftest-cpu.bpf.c \
+		-o conftest_cpu.bpf.o >&AS_MESSAGE_LOG_FD 2>&1
 }
 if test -n "$CLANG"; then
 	cpu_try_clang "$CLANG" || CLANG=
@@ -117,26 +116,38 @@ rm -f conftest-vmlinux.h conftest-cpu.bpf.c
 AS_IF([test -z "$CLANG"], [AC_MSG_ERROR([Clang 无法编译带 CO-RE 的 BPF 程序，请检查 config.log])])
 AC_MSG_RESULT([$CLANG])
 
-AC_MSG_CHECKING([whether bpftool skeletons compile and link with libbpf])
-if ! "$BPFTOOL" gen skeleton conftest-cpu.bpf.o name cpu_probe > conftest-cpu.skel.h 2>&AS_MESSAGE_LOG_FD; then
-	rm -f conftest-cpu.bpf.o conftest-cpu.skel.h
-	AC_MSG_ERROR([bpftool 无法生成 skeleton，请检查 config.log])
+# 用文件名推导 skeleton 名称，与 make 使用同一个命令形式。
+AC_MSG_CHECKING([whether $BPFTOOL can generate a skeleton])
+if "$BPFTOOL" gen skeleton conftest_cpu.bpf.o > conftest-cpu.skel.h 2>conftest-cpu.skel.err; then
+	cpu_genskel_ok=yes
+else
+	cpu_genskel_ok=no
 fi
+AC_MSG_RESULT([$cpu_genskel_ok])
+cat conftest-cpu.skel.err >&AS_MESSAGE_LOG_FD
+if test "$cpu_genskel_ok" != yes; then
+	cat conftest-cpu.skel.err >&2
+	rm -f conftest_cpu.bpf.o conftest-cpu.skel.h conftest-cpu.skel.err
+	AC_MSG_ERROR([$BPFTOOL 无法生成 skeleton，请使用支持 gen skeleton 的 bpftool 并检查 config.log])
+fi
+rm -f conftest_cpu.bpf.o conftest-cpu.skel.err
+
+AC_MSG_CHECKING([whether bpftool skeletons compile and link with libbpf])
 cpu_saved_LIBS=$LIBS
 LIBS="$LIBBPF_LIBS $LIBS"
 AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <bpf/bpf.h>
 #include "conftest-cpu.skel.h"
 ]], [[
-	struct cpu_probe *probe = cpu_probe__open();
-	int ret = probe ? cpu_probe__load(probe) : -1;
+	struct conftest_cpu_bpf *probe = conftest_cpu_bpf__open();
+	int ret = probe ? conftest_cpu_bpf__load(probe) : -1;
 	if (!ret)
-		ret = cpu_probe__attach(probe);
-	cpu_probe__destroy(probe);
+		ret = conftest_cpu_bpf__attach(probe);
+	conftest_cpu_bpf__destroy(probe);
 	return ret || libbpf_num_possible_cpus() < 1;
 ]])], [cpu_skeleton_ok=yes], [cpu_skeleton_ok=no])
 LIBS=$cpu_saved_LIBS
 CPPFLAGS=$cpu_saved_CPPFLAGS
-rm -f conftest-cpu.bpf.o conftest-cpu.skel.h
+rm -f conftest-cpu.skel.h
 AC_MSG_RESULT([$cpu_skeleton_ok])
 AS_IF([test "$cpu_skeleton_ok" != yes],
 	[AC_MSG_ERROR([需要支持 skeleton 的 libbpf 开发库和匹配的 bpftool，请检查 config.log])])
