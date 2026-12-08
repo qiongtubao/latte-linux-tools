@@ -56,8 +56,8 @@ static inline int bpf_map__get_next_key(struct bpf_map *map, const void *key,
 }
 #endif
 
-#include "nvme_latency.skel.h"
 #include "nvme_latency.h"
+#include "nvme_latency.skel.h"
 
 #define MAX_DEVS 64
 
