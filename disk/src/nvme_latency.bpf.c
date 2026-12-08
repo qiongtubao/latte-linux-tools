@@ -33,17 +33,16 @@ static __always_inline int dev_allowed(__u32 dev)
 	return ok && *ok;
 }
 
-/* 当前任务仍在执行的最外层 VFS 读写。 */
+/* 当前任务最近进入、尚未返回的 VFS 读写。 */
 struct vfs_stamp {
 	__u64 ts;
-	__u32 rw;
-	__u32 nesting;
+	__u64 rw;
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
-	__type(key, __u32); /* pid */
+	__type(key, __u64); /* pid_tgid */
 	__type(value, struct vfs_stamp);
 } vfs_ts SEC(".maps");
 
@@ -273,32 +272,37 @@ static __always_inline __u32 dev_of_rq(struct request *rq)
 
 static __always_inline int vfs_enter(__u32 rw)
 {
-	__u32 pid = (__u32)bpf_get_current_pid_tgid();
-	struct vfs_stamp *active = bpf_map_lookup_elem(&vfs_ts, &pid);
+	__u64 task = bpf_get_current_pid_tgid();
+	struct vfs_stamp stamp = { .ts = bpf_ktime_get_ns(), .rw = rw };
 
-	if (active) {
-		active->nesting++;
-	} else {
-		struct vfs_stamp stamp = {
-			.ts = bpf_ktime_get_ns(), .rw = rw, .nesting = 1,
-		};
-
-		bpf_map_update_elem(&vfs_ts, &pid, &stamp, BPF_NOEXIST);
-	}
+	/* kretprobe 可能漏报；新调用总是覆盖之前的时间戳。 */
+	bpf_map_update_elem(&vfs_ts, &task, &stamp, BPF_ANY);
 	return 0;
 }
 
-static __always_inline int vfs_exit(void)
+static __always_inline int clear_vfs_stamp(void)
 {
-	__u32 pid = (__u32)bpf_get_current_pid_tgid();
-	struct vfs_stamp *active = bpf_map_lookup_elem(&vfs_ts, &pid);
+	__u64 task = bpf_get_current_pid_tgid();
 
-	if (active && --active->nesting == 0)
-		bpf_map_delete_elem(&vfs_ts, &pid);
+	if (bpf_map_lookup_elem(&vfs_ts, &task))
+		bpf_map_delete_elem(&vfs_ts, &task);
 	return 0;
 }
 
-/* V: 仅将同一任务、同一方向的 bio 关联至活动 VFS 调用。 */
+/* 清理漏过 kretprobe 的时间戳，避免跨 syscall 或线程生命周期关联。 */
+SEC("raw_tracepoint/sys_exit")
+int BPF_PROG(raw_vfs_sys_exit)
+{
+	return clear_vfs_stamp();
+}
+
+SEC("raw_tracepoint/sched_process_exit")
+int BPF_PROG(raw_vfs_task_exit)
+{
+	return clear_vfs_stamp();
+}
+
+/* 嵌套时取最近入口；任一返回都清理，避免残留未配对的内层记录。 */
 #define DEF_V_PROBE(fn, rw)                    \
 	SEC("kprobe/" #fn)                     \
 	int BPF_KPROBE(kp_v_##fn)              \
@@ -308,7 +312,7 @@ static __always_inline int vfs_exit(void)
 	SEC("kretprobe/" #fn)                  \
 	int BPF_KRETPROBE(krp_v_##fn)           \
 	{                                      \
-		return vfs_exit();             \
+		return clear_vfs_stamp();     \
 	}
 
 DEF_V_PROBE(vfs_read, 0)
@@ -323,12 +327,12 @@ static __always_inline int record_bio_queue(struct bio *bio)
 {
 	__u64 key = (__u64)bio;
 	struct bio_ts t = {}, *prev;
-	__u32 pid = (u32)bpf_get_current_pid_tgid();
+	__u64 task = bpf_get_current_pid_tgid();
 	struct vfs_stamp *v;
 
 	if (!dev_allowed(dev_of_bio(bio)))
 		return 0;
-	v = bpf_map_lookup_elem(&vfs_ts, &pid);
+	v = bpf_map_lookup_elem(&vfs_ts, &task);
 	if (v && v->rw == rw_of(BPF_CORE_READ(bio, bi_opf)))
 		t.t_v = v->ts;
 	t.t_q = bpf_ktime_get_ns();

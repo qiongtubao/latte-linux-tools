@@ -688,6 +688,8 @@ int main(int argc, char **argv)
 		if (p == skel->progs.tp_block_bio_remap ||
 		    p == skel->progs.kp_blk_mq_free_request ||
 		    p == skel->progs.kp_bio_uninit ||
+		    p == skel->progs.raw_vfs_sys_exit ||
+		    p == skel->progs.raw_vfs_task_exit ||
 		    p == skel->progs.raw_block_split ||
 		    p == skel->progs.raw_block_split_legacy ||
 		    p == skel->progs.raw_block_rq_requeue ||

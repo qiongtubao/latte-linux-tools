@@ -9,7 +9,7 @@ VFS   bio 提交  remap    请求插入  开始请求  完成
 
 | 阶段 | 挂载点 | 含义 |
 |---|---|---|
-| V2Q | `vfs_read` / `vfs_write` / `vfs_readv` / `vfs_writev` → `block_bio_queue` | VFS 提交到块层（同任务同方向近似，另尝试挂载 `vfs_iocb_iter_read/write`） |
+| V2Q | `vfs_read` / `vfs_write` / `vfs_readv` / `vfs_writev` → `block_bio_queue` | 最近一次同任务、同方向 VFS 调用到 bio 入块层（另尝试挂载 `vfs_iocb_iter_read/write`） |
 | Q2I | `block_bio_queue` → `block_rq_insert` | bio 进块层到请求插入 |
 | A2I | `block_bio_remap` → `block_rq_insert` | remap 到插入（如分区映射或 DM 层叠） |
 | I2D | `block_rq_insert` → `blk_mq_start_request` | 调度器内等待下发 |
@@ -27,6 +27,7 @@ S 按驱动尝试挂载 `nvme_queue_rq`、`scsi_queue_rq`、`virtio_queue_rq`、
 - 每个 request 通过首个 bio 对象关联 Q/A，避免合并或重映射改变扇区和长度导致配对失败。`block_split` 将原 bio 的时间戳传给拆出的 bio。其他克隆路径如果没有经过 Q 探针，对应请求仍可能缺少 Q。
 - I 阶段优先挂载 `block_rq_insert` raw tracepoint，挂载失败时尝试 `blk_mq_insert_request` kprobe。两者都不可用时，Q2I、A2I 和 I2D 无样本，其余阶段继续采集。
 - 直发请求可能不经过 I。异步提交如果跨任务或绕过已挂载的 VFS 入口，也可能没有 V。各延迟阶段只显示本周期有样本的行。
+- VFS 入口每次刷新 V，受监控的函数返回、系统调用退出和任务退出都会清理时间戳。嵌套 VFS 调用使用最近的入口，内层返回后的 bio 可能缺少 V。
 - 直方图为 log2 桶（64 桶，[2^b, 2^(b+1)) ns），输出区间差分的 COUNT/AVG/P50/P99，延迟表的 MAX 上界为最高非空桶的上界。
 
 ## 构建
