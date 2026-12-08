@@ -31,25 +31,35 @@ int main(int argc, char **argv)
 	struct tool_opts o;
 	struct runqlat_bpf *skel;
 	struct pcpu_reader *r_hist = NULL, *r_ev = NULL, *r_mx = NULL;
-	unsigned ncpu = compat_possible_cpus();
+	int possible_cpus;
+	unsigned ncpu;
 	int interval;
 
 	/* -p: 只统计目标进程的调度延迟 */
 	if (!tool_parse_opts(argc, argv, &o, "[runqlat: 调度延迟直方图]"))
 		return 1;
 	interval = o.interval;
+	possible_cpus = compat_possible_cpus();
+	if (possible_cpus < 1)
+		return 1;
+	ncpu = (unsigned)possible_cpus;
 
 	skel = runqlat_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
-	bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_pid), &(uint32_t){0},
-			    &o.pid, 0);
-	{
-		uint32_t on = o.filter_pid;
-		bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_on), &(uint32_t){0},
-				    &on, 0);
+	if (runqlat_bpf__load(skel)) {
+		fprintf(stderr, "load 失败: %s\n", strerror(errno));
+		runqlat_bpf__destroy(skel);
+		return 1;
 	}
-	if (runqlat_bpf__load(skel)) { fprintf(stderr, "load 失败(需 root/BPF 权限): %s\n", strerror(errno)); return 1; }
-	if (runqlat_bpf__attach(skel)) { fprintf(stderr, "attach 失败: %s\n", strerror(errno)); return 1; }
+	if (set_task_filter(&o, skel->maps.ftarget_pid, skel->maps.ftarget_on)) {
+		runqlat_bpf__destroy(skel);
+		return 1;
+	}
+	if (runqlat_bpf__attach(skel)) {
+		fprintf(stderr, "attach 失败: %s\n", strerror(errno));
+		runqlat_bpf__destroy(skel);
+		return 1;
+	}
 
 	r_hist = pcpu_reader_new(bpf_map__fd(skel->maps.runqlat), ncpu);
 	r_ev = pcpu_reader_new(bpf_map__fd(skel->maps.rq_events), ncpu);
@@ -59,7 +69,7 @@ int main(int argc, char **argv)
 
 	install_signal_handlers();
 	printf("每 %d 秒打印一次, Ctrl-C 退出 (%u CPU)%s\n", interval, ncpu,
-	       o.filter_pid ? ", 过滤进程" : "");
+	       o.filter_pid ? ", 过滤线程" : "");
 
 	while (!g_exiting) {
 		char ts[32];

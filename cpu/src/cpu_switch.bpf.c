@@ -15,11 +15,14 @@
 #include <bpf/bpf_tracing.h>
 
 /* 与内核版本无关的手写位值(不依赖 vmlinux.h 的 TASK_* 宏) */
-#define MAX_STATE	8
+#define MAX_STATE	6
 #define MAX_CPU		512
 #define MAX_TASKS	16384
 
 #include "common/filter.bpf.h"
+
+/* sched_switch tracepoint 将 TASK_REPORT_MAX (R+) 用作抢占标志。 */
+#define SCHED_PREEMPT_FLAG 0x100
 
 /* 每原因切换次数(见文件头分类) */
 struct {
@@ -98,21 +101,17 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 	__u64 *c;
 	__u32 st;
 
-	/* 进程过滤: prev/next 任一命中即放行(off-CPU 配对需要双向) */
-	if (!pass_filter(pid) && !pass_filter((__u32)ctx->next_pid))
-		return 0;
-
 	/* 每 CPU 切换次数 */
 	c = bpf_map_lookup_elem(&cpu_switches, &cpu);
 	if (c)
 		(*c)++;
 
 	/* 记录切出时刻, 供下次切入时算 off-CPU */
-	if (pid)
+	if (pid && pass_filter(pid) && !(ctx->prev_state & (0x10 | 0x20)))
 		bpf_map_update_elem(&last_out, &pid, &now, BPF_ANY);
 
 	/* 切换原因分类 + 每任务自愿/非自愿计数 */
-	if (ctx->prev_state == 0)
+	if (ctx->prev_state & SCHED_PREEMPT_FLAG)
 		st = 0;					/* 被抢占(非自愿) */
 	else if (ctx->prev_state & 0x2)		/* TASK_UNINTERRUPTIBLE */
 		st = 2;
@@ -120,12 +119,14 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 		st = 1;
 	else if (ctx->prev_state & (0x4 | 0x8))	/* STOPPED | TRACED */
 		st = 3;
-	else					/* EXIT_ZOMBIE/DEAD 等 */
-		st = 4;
+	else if (ctx->prev_state & (0x10 | 0x20))
+		st = 4;				/* EXIT_DEAD / EXIT_ZOMBIE */
+	else
+		st = 5;				/* R、parked 或 idle 等 */
 	c = bpf_map_lookup_elem(&reason, &st);
 	if (c)
 		(*c)++;
-	if (pid) {
+	if (pid && pass_filter(pid)) {
 		struct task_key tk = {};
 		struct task_stat *ts;
 
@@ -133,14 +134,14 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 		__builtin_memcpy(tk.comm, ctx->prev_comm, sizeof(tk.comm));
 		ts = bpf_map_lookup_elem(&task_stat, &tk);
 		if (ts) {
-			if (st == 0)
+			if (st == 0 || ctx->prev_state == 0)
 				ts->involuntary++;
 			else
 				ts->voluntary++;
 		} else {
 			struct task_stat v = {};
 
-			if (st == 0)
+			if (st == 0 || ctx->prev_state == 0)
 				v.involuntary = 1;
 			else
 				v.voluntary = 1;
@@ -166,7 +167,7 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 		__u64 *ts;
 		struct offcpu_val v = {};
 
-		if (!npid)
+		if (!npid || !pass_filter(npid))
 			return 0;
 		ts = bpf_map_lookup_elem(&last_out, &npid);
 		if (!ts)

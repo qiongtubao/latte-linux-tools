@@ -63,10 +63,11 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 	__u64 now = bpf_ktime_get_ns();
 	__u64 *last, delta;
 	__u32 pid = (__u32)ctx->prev_pid;
+	__u32 next = (__u32)ctx->next_pid;
 
 	/* CPU 忙闲: 上次事件到现在, 若之前跑的不是 idle(0) 则为忙 */
 	last = bpf_map_lookup_elem(&cpu_last, &cpu);
-	if (last && now > *last) {
+	if (last && *last && now > *last) {
 		delta = now - *last;
 		if (pid) {
 			__u64 *busy = bpf_map_lookup_elem(&cpu_busy, &cpu);
@@ -100,7 +101,7 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 	}
 
 	/* 新任务切入时刻(下次它切出时配对) */
-	if (ctx->next_pid)
-		bpf_map_update_elem(&task_last, (__u32 *)&ctx->next_pid, &now, BPF_ANY);
+	if (next && pass_filter(next))
+		bpf_map_update_elem(&task_last, &next, &now, BPF_ANY);
 	return 0;
 }

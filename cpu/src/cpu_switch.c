@@ -10,12 +10,12 @@
 #include "common/common.h"
 #include "cpu_switch.skel.h"
 
-#define MAX_STATE 8
+#define MAX_STATE 6
 #define MAX_TOP 16
 
 static const char *reason_names[MAX_STATE] = {
 	"被抢占(非自愿)", "自愿睡眠(等事件)", "不可中断等待(IO)", "停止/被跟踪",
-	"退出", "保留", "保留", "保留",
+	"退出", "可运行/其他",
 };
 
 /* 与 BPF 侧结构对应, 字段布局必须一致 */
@@ -94,26 +94,35 @@ int main(int argc, char **argv)
 	struct tool_opts o;
 	struct cpu_switch_bpf *skel;
 	struct pcpu_reader *r_reason = NULL, *r_sw = NULL;
-	unsigned ncpu = compat_possible_cpus();
+	int possible_cpus;
+	unsigned ncpu;
 	int interval;
 
 	/* -p 过滤 off-CPU/任务统计/抢占者; 全机口径(原因分布/每CPU速率)照常 */
 	if (!tool_parse_opts(argc, argv, &o, "[cpu_switch: 切换原因/off-CPU/抢占者]"))
 		return 1;
 	interval = o.interval;
+	possible_cpus = compat_possible_cpus();
+	if (possible_cpus < 1)
+		return 1;
+	ncpu = (unsigned)possible_cpus;
 
 	skel = cpu_switch_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
-	/* -p: 打开过滤开关并写入目标 pid */
-	bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_pid), &(uint32_t){0},
-			    &o.pid, 0);
-	{
-		uint32_t on = o.filter_pid;
-		bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_on), &(uint32_t){0},
-				    &on, 0);
+	if (cpu_switch_bpf__load(skel)) {
+		fprintf(stderr, "load 失败: %s\n", strerror(errno));
+		cpu_switch_bpf__destroy(skel);
+		return 1;
 	}
-	if (cpu_switch_bpf__load(skel)) { fprintf(stderr, "load 失败(需 root/BPF 权限): %s\n", strerror(errno)); return 1; }
-	if (cpu_switch_bpf__attach(skel)) { fprintf(stderr, "attach 失败: %s\n", strerror(errno)); return 1; }
+	if (set_task_filter(&o, skel->maps.ftarget_pid, skel->maps.ftarget_on)) {
+		cpu_switch_bpf__destroy(skel);
+		return 1;
+	}
+	if (cpu_switch_bpf__attach(skel)) {
+		fprintf(stderr, "attach 失败: %s\n", strerror(errno));
+		cpu_switch_bpf__destroy(skel);
+		return 1;
+	}
 
 	r_reason = pcpu_reader_new(bpf_map__fd(skel->maps.reason), ncpu);
 	r_sw = pcpu_reader_new(bpf_map__fd(skel->maps.cpu_switches), ncpu);
@@ -122,7 +131,7 @@ int main(int argc, char **argv)
 
 	install_signal_handlers();
 	printf("每 %d 秒打印一次, Ctrl-C 退出 (%u CPU)%s\n", interval, ncpu,
-	       o.filter_pid ? ", 过滤进程" : "");
+	       o.filter_pid ? ", 过滤线程" : "");
 
 	while (!g_exiting) {
 		char ts[32];
@@ -145,27 +154,21 @@ int main(int argc, char **argv)
 		}
 
 		/* off-CPU Top: 遍历(读后清零) */
-		hash_for_each(bpf_map__fd(skel->maps.offcpu_task),
-			      sizeof(struct task_key), sizeof(struct offcpu_val),
-			      offcpu_cb, &ot, 1);
+		hash_for_each(bpf_map__fd(skel->maps.offcpu_task), offcpu_cb, &ot);
 		/* 每任务自愿/非自愿 + 抢占者: 遍历(读后清零) */
-		hash_for_each(bpf_map__fd(skel->maps.task_stat),
-			      sizeof(struct task_key), sizeof(struct task_stat),
-			      task_stat_cb, &tt, 1);
-		hash_for_each(bpf_map__fd(skel->maps.preemptor),
-			      sizeof(struct task_key), sizeof(uint64_t),
-			      preemptor_cb, &pk, 1);
+		hash_for_each(bpf_map__fd(skel->maps.task_stat), task_stat_cb, &tt);
+		hash_for_each(bpf_map__fd(skel->maps.preemptor), preemptor_cb, &pk);
 
 		now_str(ts, sizeof(ts));
 		printf("\n[%s] 切换总数 %.1f/s (全机)\n", ts,
 		       (double)sw_total / interval);
-		for (int k = 0; k < 5; k++) {
-			uint64_t sum = reason[0] + reason[1] + reason[2] + reason[3] + reason[4];
-			if (!reason[k] && k > 3)
-				break;
+		uint64_t total_reasons = 0;
+		for (int k = 0; k < MAX_STATE; k++)
+			total_reasons += reason[k];
+		for (int k = 0; k < MAX_STATE; k++) {
 			printf("  %-18s %12llu  %5.1f%%\n", reason_names[k],
 			       (unsigned long long)reason[k],
-			       sum ? 100.0 * reason[k] / sum : 0.0);
+			       total_reasons ? 100.0 * reason[k] / total_reasons : 0.0);
 		}
 		printf("  off-CPU Top %u:\n", o.top_n);
 		printf("    %-10s %-16s %12s %10s\n", "PID", "进程", "累计等待", "次数");

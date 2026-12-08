@@ -41,25 +41,35 @@ int main(int argc, char **argv)
 	struct tool_opts o;
 	struct cpu_usage_bpf *skel;
 	struct pcpu_reader *r_busy = NULL;
-	unsigned ncpu = compat_possible_cpus();
+	int possible_cpus;
+	unsigned ncpu;
 	int interval;
 
 	/* -p: 只统计目标任务的 on-CPU(每 CPU 忙闲仍为全机口径) */
 	if (!tool_parse_opts(argc, argv, &o, "[cpu_usage: 每 CPU 忙闲/任务 CPU Top]"))
 		return 1;
 	interval = o.interval;
+	possible_cpus = compat_possible_cpus();
+	if (possible_cpus < 1)
+		return 1;
+	ncpu = (unsigned)possible_cpus;
 
 	skel = cpu_usage_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
-	bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_pid), &(uint32_t){0},
-			    &o.pid, 0);
-	{
-		uint32_t on = o.filter_pid;
-		bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_on), &(uint32_t){0},
-				    &on, 0);
+	if (cpu_usage_bpf__load(skel)) {
+		fprintf(stderr, "load 失败: %s\n", strerror(errno));
+		cpu_usage_bpf__destroy(skel);
+		return 1;
 	}
-	if (cpu_usage_bpf__load(skel)) { fprintf(stderr, "load 失败(需 root/BPF 权限): %s\n", strerror(errno)); return 1; }
-	if (cpu_usage_bpf__attach(skel)) { fprintf(stderr, "attach 失败: %s\n", strerror(errno)); return 1; }
+	if (set_task_filter(&o, skel->maps.ftarget_pid, skel->maps.ftarget_on)) {
+		cpu_usage_bpf__destroy(skel);
+		return 1;
+	}
+	if (cpu_usage_bpf__attach(skel)) {
+		fprintf(stderr, "attach 失败: %s\n", strerror(errno));
+		cpu_usage_bpf__destroy(skel);
+		return 1;
+	}
 
 	r_busy = pcpu_reader_new(bpf_map__fd(skel->maps.cpu_busy), ncpu);
 	if (!r_busy)
@@ -67,7 +77,7 @@ int main(int argc, char **argv)
 
 	install_signal_handlers();
 	printf("每 %d 秒打印一次, Ctrl-C 退出 (%u CPU)%s\n", interval, ncpu,
-	       o.filter_pid ? ", 过滤进程" : "");
+	       o.filter_pid ? ", 过滤线程" : "");
 
 	while (!g_exiting) {
 		char ts[32];
@@ -100,9 +110,7 @@ int main(int argc, char **argv)
 		       tot_cap ? 100.0 * tot_busy / tot_cap : 0.0);
 
 		/* 任务 CPU Top: 遍历取 Top 后清零 */
-		hash_for_each(bpf_map__fd(skel->maps.task_oncpu),
-			      sizeof(struct task_key), sizeof(struct task_val),
-			      top_cb, &t, 1);
+		hash_for_each(bpf_map__fd(skel->maps.task_oncpu), top_cb, &t);
 
 		printf("  任务 CPU Top %u:\n", o.top_n);
 		printf("    %-10s %-16s %10s %8s\n", "PID", "任务", "on-CPU", "占比");

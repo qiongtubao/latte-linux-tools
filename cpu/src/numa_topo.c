@@ -88,13 +88,18 @@ int main(int argc, char **argv)
 	struct tool_opts o;
 	struct numa_topo_bpf *skel;
 	struct pcpu_reader *r_mig = NULL;
-	unsigned ncpu = compat_possible_cpus();
+	int possible_cpus;
+	unsigned ncpu;
 	int node_of[MAX_CPU];
 	int interval;
 
 	if (!tool_parse_opts(argc, argv, &o, "[numa_topo: NUMA 拓扑/跨节点迁移]"))
 		return 1;
 	interval = o.interval;
+	possible_cpus = compat_possible_cpus();
+	if (possible_cpus < 1)
+		return 1;
+	ncpu = (unsigned)possible_cpus;
 
 	memset(node_of, -1, sizeof(node_of));
 
@@ -127,20 +132,32 @@ int main(int argc, char **argv)
 
 	skel = numa_topo_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
-	bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_pid), &(uint32_t){0},
-			    &o.pid, 0);
-	{
-		uint32_t on = o.filter_pid;
-		bpf_map_update_elem(bpf_map__fd(skel->maps.ftarget_on), &(uint32_t){0},
-				    &on, 0);
+	if (numa_topo_bpf__load(skel)) {
+		fprintf(stderr, "load 失败: %s\n", strerror(errno));
+		numa_topo_bpf__destroy(skel);
+		return 1;
 	}
-	/* 填充 cpu->node 映射供 BPF 查询(load 前: ARRAY map 初值安全) */
-	for (unsigned c = 0; c < ncpu && c < MAX_CPU; c++)
-		if (node_of[c] >= 0)
-			bpf_map_update_elem(bpf_map__fd(skel->maps.cpu_node), &c,
-					    &node_of[c], 0);
-	if (numa_topo_bpf__load(skel)) { fprintf(stderr, "load 失败(需 root/BPF 权限): %s\n", strerror(errno)); return 1; }
-	if (numa_topo_bpf__attach(skel)) { fprintf(stderr, "attach 失败: %s\n", strerror(errno)); return 1; }
+	if (set_task_filter(&o, skel->maps.ftarget_pid, skel->maps.ftarget_on)) {
+		numa_topo_bpf__destroy(skel);
+		return 1;
+	}
+	for (uint32_t c = 0; c < MAX_CPU; c++) {
+		/* 0 表示未知节点，已知 node N 存 N+1。 */
+		uint32_t node = node_of[c] + 1;
+
+		if (node && bpf_map_update_elem(bpf_map__fd(skel->maps.cpu_node), &c,
+					       &node, BPF_ANY)) {
+			fprintf(stderr, "写入 CPU %u 的 NUMA 节点失败: %s\n",
+				c, strerror(errno));
+			numa_topo_bpf__destroy(skel);
+			return 1;
+		}
+	}
+	if (numa_topo_bpf__attach(skel)) {
+		fprintf(stderr, "attach 失败: %s\n", strerror(errno));
+		numa_topo_bpf__destroy(skel);
+		return 1;
+	}
 
 	r_mig = pcpu_reader_new(bpf_map__fd(skel->maps.mig_stat), ncpu);
 	if (!r_mig)
@@ -150,7 +167,7 @@ int main(int argc, char **argv)
 	{
 		int nnodes = 0;
 
-		for (unsigned c = 0; c < ncpu; c++) {
+		for (unsigned c = 0; c < MAX_CPU; c++) {
 			if (node_of[c] < 0)
 				continue;
 			nnodes = node_of[c] + 1 > nnodes ? node_of[c] + 1 : nnodes;
@@ -158,7 +175,7 @@ int main(int argc, char **argv)
 		printf("  节点数: %d\n", nnodes);
 		for (int n = 0; n < nnodes; n++) {
 			printf("  node%d CPUs:", n);
-			for (unsigned c = 0; c < ncpu; c++)
+			for (unsigned c = 0; c < MAX_CPU; c++)
 				if (node_of[c] == n)
 					printf(" %u", c);
 			printf("\n");
@@ -191,9 +208,7 @@ int main(int argc, char **argv)
 			pcpu_read_u64(r_mig, k, &stat[k]);
 
 		/* 每任务迁移 Top 5: 遍历取 Top 后清零 */
-		hash_for_each(bpf_map__fd(skel->maps.mig_task),
-			      sizeof(struct mig_key), sizeof(uint64_t),
-			      mig_task_cb, &mt, 1);
+		hash_for_each(bpf_map__fd(skel->maps.mig_task), mig_task_cb, &mt);
 
 		now_str(ts, sizeof(ts));
 		printf("[%s] 迁移: 总 %llu  同节点 %llu  跨节点 %llu (%.1f%%)\n",

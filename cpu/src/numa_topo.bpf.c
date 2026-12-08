@@ -45,6 +45,7 @@ SEC("tp/sched/sched_migrate_task")
 int sched_migrate(struct trace_event_raw_sched_migrate_task *ctx)
 {
 	__u32 *src, *dst;
+	__u32 orig_cpu = ctx->orig_cpu, dest_cpu = ctx->dest_cpu;
 	__u32 key;
 	__u64 *c;
 
@@ -52,11 +53,11 @@ int sched_migrate(struct trace_event_raw_sched_migrate_task *ctx)
 	if (!pass_filter((__u32)ctx->pid))
 		return 0;
 	/* 越界防御: 事件里的 cpu 号可能来自更大机器的格式 */
-	if ((__u32)ctx->orig_cpu >= MAX_CPU || (__u32)ctx->dest_cpu >= MAX_CPU)
+	if (orig_cpu >= MAX_CPU || dest_cpu >= MAX_CPU)
 		return 0;
-	src = bpf_map_lookup_elem(&cpu_node, (__u32 *)&ctx->orig_cpu);
-	dst = bpf_map_lookup_elem(&cpu_node, (__u32 *)&ctx->dest_cpu);
-	if (!src || !dst)
+	src = bpf_map_lookup_elem(&cpu_node, &orig_cpu);
+	dst = bpf_map_lookup_elem(&cpu_node, &dest_cpu);
+	if (!src || !dst || !*src || !*dst)
 		return 0;
 
 	key = 2;

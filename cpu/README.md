@@ -18,16 +18,17 @@
 
 | prev_state | 原因 | 典型含义 |
 |---|---|---|
-| `0` (TASK_RUNNING) | 被抢占（非自愿） | 时间片耗尽 / 更高优先级到来 |
+| `R+`（`TASK_REPORT_MAX`） | 被抢占 | 时间片耗尽 / 更高优先级到来 |
 | `TASK_INTERRUPTIBLE` | 自愿睡眠 | 等 IO/锁/条件变量/epoll |
 | `TASK_UNINTERRUPTIBLE` | 不可中断等待 | 通常磁盘 IO、内核锁 |
 | `TASK_STOPPED\|TRACED` | 停止/跟踪 | gdb、SIGSTOP |
-| 其余（EXIT_*） | 退出 | 进程终止 |
+| `EXIT_DEAD` / `EXIT_ZOMBIE` | 退出 | 进程终止 |
+| `0`（TASK_RUNNING）及其余状态 | 可运行 / 其他 | 包括仍可运行的切换、parked 和 idle |
 
 - 被抢占占比高 → CPU 竞争激烈；不可中断高 → 块 IO 瓶颈（配合 `ebpf_nvme_latency`）。
 - off-CPU Top：任务切出→切入间隔累计，显示谁在等待、等多久。
 - 增强：被抢占时按 next 任务记"Top 抢占者"；每任务自愿/非自愿切换计数。
-  自愿睡眠多 = 等事件（正常）；非自愿多 = 该任务被频繁抢占或抢占别人。
+  自愿睡眠多 = 等事件（正常）；非自愿多 = 该任务常在仍可运行时被切出。
 
 ```sh
 sudo ./cpu_switch -i 5 -n 10   # 5s 一打印, Top 10
@@ -87,16 +88,20 @@ sudo ./cpufreq -i 5
 
 ```sh
 ./autogen.sh          # 生成 configure(首次或 configure.ac 变更后)
-./configure           # 环境检查: gcc/clang(BPF 后端)/bpftool/libbpf>=0.6/zlib/libelf/内核 BTF
+./configure           # 检查宿主编译器、Clang BPF 后端和目标内核 BTF
 make                  # 构建期自动: bpftool btf dump 生成 vmlinux.h(不入库)
-make clean            # 清理 build/(vmlinux.h、骨架、BPF 对象、可执行文件)
+make install          # 安装六个可执行文件，支持 DESTDIR
+make clean            # 清理生成的头文件、对象和可执行文件
 ```
 
-可覆盖项: `./configure CLANG=clang-15 BPFTOOL=/path/bpftool`、
-`--with-vmlinux-btf=/path/to/vmlinux`(BTF 不在默认路径时)。
+可用 `CLANG=clang-15`、`BPFTOOL=/path/to/bpftool` 或 `BPF_CPU=v3` 覆盖默认设置。
+默认使用 BPF ISA v1，避免 Clang 升级时隐式改变指令集。
+为其他内核编译时，使用 `--with-vmlinux-btf=/path/to/vmlinux` 提供该内核的 ELF 或原始 BTF。
+交叉编译同时指定 Autoconf 的 `--host` 和目标用户态工具链。
 
-configure 打印配置摘要(CC/clang 版本/BPF 架构/libbpf/内核版本/BTF 路径);
-环境不满足时直接报错并给出安装命令(Ubuntu/RHEL/Arch/openSUSE)。
+`configure` 使用目标 BTF 编译一个 CO-RE BPF 程序，再用选定的 bpftool 生成 skeleton，
+并与用户态 libbpf 头文件和库编译链接。libbpf 最低要求为 0.6。
+非系统路径下可设置 `LIBBPF_CFLAGS` 和 `LIBBPF_LIBS`。
 
 ## 使用方式
 
@@ -106,23 +111,23 @@ configure 打印配置摘要(CC/clang 版本/BPF 架构/libbpf/内核版本/BTF 
 |---|---|
 | `-i 秒` | 打印间隔(默认 5) |
 | `-n 条数` | Top N 条数(默认 10, 最大 16) |
-| `-p pid` | 只统计指定进程(按 TGID/TID 过滤) |
+| `-p tid` | 按线程 ID 过滤任务统计 |
 | `-q` | 静默模式 |
 | `-h` | 帮助 |
 
 ```sh
 sudo ./cpu_switch -i 5 -n 10          # 全机
-sudo ./cpu_switch -i 5 -p 1234        # 只看进程 1234
-sudo ./cpu_usage -i 5 -p 1234         # 进程 1234 的 CPU 使用
-sudo ./runqlat -i 5 -p 1234           # 进程 1234 的调度延迟
-sudo ./numa_topo -i 5 -p 1234         # 进程 1234 的跨节点迁移
+sudo ./cpu_switch -i 5 -p 1234        # 只看线程 1234
+sudo ./cpu_usage -i 5 -p 1234         # 线程 1234 的 CPU 使用
+sudo ./runqlat -i 5 -p 1234           # 线程 1234 的调度延迟
+sudo ./numa_topo -i 5 -p 1234         # 线程 1234 的跨节点迁移
 sudo ./softirq_dist -i 5              # 软/硬中断(全机事件, 无进程维度)
 sudo ./cpufreq -i 5                   # CPU 频率(全机硬件事件, 无进程维度)
 ```
 
--p 过滤在 BPF 侧早期丢弃(公共组件 `src/common/filter.bpf.h`);
-cpu_switch 的 off-CPU 配对按 prev/next 双向命中放行;
-softirq_dist/cpufreq 为全机事件, 不支持 -p。
+`-p` 使用 tracepoint 中的线程 ID。进程号作为参数时只匹配主线程。
+`cpu_switch` 的切换原因和每 CPU 速率、`cpu_usage` 的 CPU 忙闲均按全机统计。
+`softirq_dist` 和 `cpufreq` 仅采集全机事件。
 
 ## 架构
 
@@ -130,19 +135,15 @@ softirq_dist/cpufreq 为全机事件, 不支持 -p。
 src/
 ├── common/            公共组件(用户态 libcommon.a + BPF 侧头文件)
 │   ├── common.c/.h    参数解析/信号/percpu 读清零/hash 遍历/Top-N/libbpf 版本兼容
-│   └── filter.bpf.h   BPF 侧进程过滤(ftarget_pid/ftarget_on 映射 + pass_filter)
+│   └── filter.bpf.h   BPF 侧线程过滤(ftarget_pid/ftarget_on 映射 + pass_filter)
 ├── *.bpf.c            BPF 程序(tracepoint 挂载, include filter.bpf.h 接过滤)
 ├── *.c                各工具用户态逻辑(采样/聚合/打印)
-└── vmlinux.h          构建期由 bpftool 生成(不入库)
+build/vmlinux.h        构建期由 bpftool 生成
 ```
 
-版本兼容策略:
-- 不同内核: CO-RE 重定位(5.2+ 且 CONFIG_DEBUG_INFO_BTF=y), vmlinux.h 从本机 BTF 生成;
-- 不同 libbpf(>=0.6): configure 探测 + `common.h` 按版本宏分派(CPU 数探测等走 compat 组件);
-- 不同 clang(>=10)/bpftool(>=5.6): configure 做功能探测(gen skeleton/btf dump)。
+## 内核运行条件
 
-## 验证
-
-- 编译：`make` 用户态与 BPF 侧零 warning（仅 vmlinux.h 自身 5 条既有声明警告，与 `ebpf_nvme_latency` 相同）。
-- 运行需 root 与 `CONFIG_BPF_SYSCALL`；无 root 时报 `load 失败(需 root/BPF 权限): Operation not permitted`，属预期。
-- `runqlat` 的 log2 桶用有界循环实现（clang 18 BPF 后端不支持 `__builtin_clzll`）。
+- 目标内核需要启用 BPF syscall，并提供 CO-RE 所需的 BTF 和各工具对应的 tracepoint。CPU 频率事件是否可用还取决于平台。
+- `runqlat` 通过移位计算 log2 桶，BPF 程序无需有界循环。
+- 每 CPU 显示和 NUMA 拓扑的 CPU ID 上限为 511。per-CPU map 的读写缓冲按内核 possible CPU 数分配。
+- `make` 验证构建。具备 BPF 权限时，运行各工具以验证实际内核的 verifier、挂载和采样。

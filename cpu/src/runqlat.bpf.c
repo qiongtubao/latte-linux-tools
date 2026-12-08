@@ -45,31 +45,27 @@ struct {
 	__type(value, __u64);
 } rq_max_us SEC(".maps");
 
-/* 唤醒入口: 记录时刻. is_new 仅区分 sched_wakeup_new, 逻辑一致 */
-static __always_inline int on_wakeup(__u32 pid, int target_cpu, int is_new)
+/* 两个唤醒事件共用同一个 tracepoint 模板。 */
+static __always_inline int on_wakeup(__u32 pid)
 {
 	__u64 now = bpf_ktime_get_ns();
 
-	(void)target_cpu;
-	(void)is_new;
 	if (!pid || !pass_filter(pid))
 		return 0;
 	bpf_map_update_elem(&wake_ts, &pid, &now, BPF_ANY);
 	return 0;
 }
 
-/* 新内核(>=5.?)与旧内核的唤醒 tracepoint 结构差异由 vmlinux.h 统一:
- * 两者字段布局一致(pid/target_cpu 在前), 模板结构可互换 */
 SEC("tp/sched/sched_wakeup")
 int sched_wakeup(struct trace_event_raw_sched_wakeup_template *ctx)
 {
-	return on_wakeup((__u32)ctx->pid, ctx->target_cpu, 0);
+	return on_wakeup((__u32)ctx->pid);
 }
 
 SEC("tp/sched/sched_wakeup_new")
 int sched_wakeup_new(struct trace_event_raw_sched_wakeup_template *ctx)
 {
-	return on_wakeup((__u32)ctx->pid, ctx->target_cpu, 1);
+	return on_wakeup((__u32)ctx->pid);
 }
 
 SEC("tp/sched/sched_switch")
@@ -93,11 +89,28 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 		__u64 *h, *ev, *mx;
 		__u64 v = us;
 
-		/* log2 桶: 有界循环(clang BPF 后端不支持 __builtin_clzll) */
-		for (int i = 0; i < 64 && v > 1; i++) {
-			v >>= 1;
-			slot++;
+		/* 二分移位求 floor(log2(us))，兼容不支持 BPF 循环的内核。 */
+		if (v >> 32) {
+			v >>= 32;
+			slot += 32;
 		}
+		if (v >> 16) {
+			v >>= 16;
+			slot += 16;
+		}
+		if (v >> 8) {
+			v >>= 8;
+			slot += 8;
+		}
+		if (v >> 4) {
+			v >>= 4;
+			slot += 4;
+		}
+		if (v >> 2) {
+			v >>= 2;
+			slot += 2;
+		}
+		slot += v >> 1;
 		h = bpf_map_lookup_elem(&runqlat, &slot);
 		if (h)
 			*h += 1;

@@ -19,11 +19,6 @@ static const char *vec_names[NR_SOFTIRQ] = {
 	"SCHED", "HRTIMER", "RCU", "10", "11", "12", "13", "14", "15",
 };
 
-struct hi_val { uint64_t cnt; uint64_t ns; };
-
-/* CPU 数供回调使用(回调签名无参数, 用全局) */
-unsigned g_ncpu = 1;
-
 /* 每 irq 耗时 Top5 聚合回调 */
 struct irq_top { struct { uint32_t irq; uint64_t ns; } e[5]; unsigned n; };
 
@@ -35,8 +30,8 @@ static void irq_ns_cb(const void *key, size_t key_sz, const void *val, size_t va
 	const uint64_t *v = val;
 	unsigned i;
 
-	(void)key_sz; (void)val_sz;
-	for (unsigned c = 0; c < g_ncpu; c++)
+	(void)key_sz;
+	for (size_t c = 0; c < val_sz / sizeof(*v); c++)
 		n += v[c];
 	for (i = 0; i < t->n; i++)
 		if (n > t->e[i].ns)
@@ -52,14 +47,18 @@ int main(int argc, char **argv)
 {
 	struct tool_opts o;
 	struct softirq_dist_bpf *skel;
-	struct pcpu_reader *r_cnt = NULL, *r_ns = NULL, *r_hi = NULL, *r_irq = NULL;
-	unsigned ncpu = compat_possible_cpus();
+	struct pcpu_reader *r_cnt = NULL, *r_ns = NULL, *r_hi = NULL;
+	int possible_cpus;
+	unsigned ncpu;
 	int interval;
 
 	if (!tool_parse_opts(argc, argv, &o, "[softirq_dist: 软/硬中断分布]"))
 		return 1;
 	interval = o.interval;
-	g_ncpu = ncpu;
+	possible_cpus = compat_possible_cpus();
+	if (possible_cpus < 1)
+		return 1;
+	ncpu = (unsigned)possible_cpus;
 
 	skel = softirq_dist_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
@@ -69,8 +68,7 @@ int main(int argc, char **argv)
 	r_cnt = pcpu_reader_new(bpf_map__fd(skel->maps.si_cnt), ncpu);
 	r_ns = pcpu_reader_new(bpf_map__fd(skel->maps.si_ns), ncpu);
 	r_hi = pcpu_reader_new(bpf_map__fd(skel->maps.hi_cnt), ncpu);
-	r_irq = pcpu_reader_new(bpf_map__fd(skel->maps.hi_ns), ncpu);
-	if (!r_cnt || !r_ns || !r_hi || !r_irq)
+	if (!r_cnt || !r_ns || !r_hi)
 		goto out;
 
 	install_signal_handlers();
@@ -92,20 +90,18 @@ int main(int argc, char **argv)
 			si_tot += cnt[v];
 		}
 		for (uint32_t c = 0; c < ncpu && c < MAX_CPU; c++) {
-			struct hi_val hv = {};
-			/* 结构体槽位: 用 raw 读整块 */
-			if (pcpu_read_raw(r_hi, c, &hv, sizeof(hv))) {
-				hi[c] = hv.cnt;
-				hi_nsc[c] = hv.ns;
+			uint64_t counts[2];
+
+			if (pcpu_read_u64s(r_hi, c, counts, 2)) {
+				hi[c] = counts[0];
+				hi_nsc[c] = counts[1];
 			}
 			hi_tot += hi[c];
 			hi_time += hi_nsc[c];
 		}
 
 		/* 每 irq 耗时 Top: percpu hash 遍历(读后清零) */
-		hash_for_each(bpf_map__fd(skel->maps.hi_ns),
-			      sizeof(uint32_t), ncpu * sizeof(uint64_t),
-			      irq_ns_cb, &it, 1);
+		hash_for_each(bpf_map__fd(skel->maps.hi_ns), irq_ns_cb, &it);
 
 		now_str(ts, sizeof(ts));
 		printf("\n[%s] 软中断(窗口 %ds):\n", ts, interval);
@@ -129,7 +125,7 @@ int main(int argc, char **argv)
 				       hi_nsc[c] / 1000000.0);
 		printf("\n");
 		printf("  硬中断耗时 Top(irq 号, 窗口累计):\n");
-		for (unsigned i = 0; i < 5 && it.e[i].irq; i++)
+		for (unsigned i = 0; i < 5 && it.e[i].ns; i++)
 			printf("    irq%-3u %10llu us\n", it.e[i].irq,
 			       (unsigned long long)(it.e[i].ns / 1000));
 	}
@@ -138,7 +134,6 @@ out:
 	pcpu_reader_free(r_cnt);
 	pcpu_reader_free(r_ns);
 	pcpu_reader_free(r_hi);
-	pcpu_reader_free(r_irq);
 	softirq_dist_bpf__destroy(skel);
 	return 0;
 }
