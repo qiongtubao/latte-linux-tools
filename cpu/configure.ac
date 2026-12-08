@@ -40,8 +40,8 @@ AC_ARG_VAR([BPFTOOL],[bpftool 路径，需支持 gen skeleton 和 btf dump])
 AC_CHECK_PROGS([BPFTOOL],[bpftool])
 AS_IF([test -z "$BPFTOOL"], [AC_MSG_ERROR([未找到 bpftool])])
 
-# pkg-config 可选。统一以头文件版本和实际编译链接结果为准。
-PKG_CHECK_MODULES([LIBBPF],[libbpf >= 0.6],[],[
+# pkg-config 可选。由头文件检查和 skeleton 编译链接验证实际能力。
+PKG_CHECK_MODULES([LIBBPF],[libbpf],[],[
 	LIBBPF_LIBS="-lbpf"
 ])
 AC_CHECK_HEADER([elf.h],[],[AC_MSG_ERROR([缺 elf.h(elfutils-libelf-devel)])])
@@ -49,11 +49,8 @@ AC_CHECK_LIB([z],[uncompress],[],[AC_MSG_ERROR([缺 zlib])])
 AC_CHECK_LIB([elf],[elf_memory],[],[AC_MSG_ERROR([缺 libelf])])
 cpu_saved_CPPFLAGS=$CPPFLAGS
 CPPFLAGS="$CPPFLAGS $LIBBPF_CFLAGS"
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <bpf/libbpf_version.h>
-#if LIBBPF_MAJOR_VERSION == 0 && LIBBPF_MINOR_VERSION < 6
-#error libbpf 0.6 or newer required
-#endif
-]], [[]])], [], [AC_MSG_ERROR([需要 libbpf >= 0.6 的开发头文件])])
+AC_CHECK_HEADERS([bpf/libbpf.h bpf/bpf.h], [],
+	[AC_MSG_ERROR([缺少 libbpf 开发头文件，请安装 libbpf-dev/libbpf-devel 或设置 LIBBPF_CFLAGS])])
 
 # ---------- 内核 BTF(vmlinux.h 由 bpftool 从它生成) ----------
 AC_ARG_WITH([vmlinux-btf],
@@ -142,7 +139,7 @@ CPPFLAGS=$cpu_saved_CPPFLAGS
 rm -f conftest-cpu.bpf.o conftest-cpu.skel.h
 AC_MSG_RESULT([$cpu_skeleton_ok])
 AS_IF([test "$cpu_skeleton_ok" != yes],
-	[AC_MSG_ERROR([bpftool 生成的 skeleton 与当前 libbpf/CC 不兼容，请检查 config.log])])
+	[AC_MSG_ERROR([需要支持 skeleton 的 libbpf 开发库和匹配的 bpftool，请检查 config.log])])
 
 # 内核版本
 KERNEL_RELEASE=`uname -r`

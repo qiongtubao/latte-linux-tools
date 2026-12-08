@@ -100,8 +100,9 @@ make clean            # 清理生成的头文件、对象和可执行文件
 交叉编译同时指定 Autoconf 的 `--host` 和目标用户态工具链。
 
 `configure` 使用目标 BTF 编译一个 CO-RE BPF 程序，再用选定的 bpftool 生成 skeleton，
-并与用户态 libbpf 头文件和库编译链接。libbpf 最低要求为 0.6。
-非系统路径下可设置 `LIBBPF_CFLAGS` 和 `LIBBPF_LIBS`。
+并与用户态 libbpf 头文件和库编译链接。支持提供 skeleton API 的旧版 libbpf，
+包括缺少 `bpf/libbpf_version.h` 的版本。非系统路径下可设置 `LIBBPF_CFLAGS` 和
+`LIBBPF_LIBS`。如果生成的 skeleton 与旧版 libbpf 不兼容，可通过 `BPFTOOL` 选择匹配的工具。
 
 ## 使用方式
 
