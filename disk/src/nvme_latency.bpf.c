@@ -164,21 +164,26 @@ static __always_inline __u32 log2_u64(__u64 v)
 	return b;
 }
 
-static __always_inline void hist_add(__u32 dev, __u32 rw, __u32 stage, __u64 ns)
+/* 全局 BPF 子程序由 verifier 独立校验，避免各阶段的分桶分支叠加。
+ * 参数范围须在子程序内检查。stage 用 64 位，让 5.10 verifier 能将
+ * 检查得到的上界用于后续的 map 偏移计算。 */
+__noinline int hist_add(__u32 dev, __u32 rw, __u64 stage, __u64 ns)
 {
-	struct hists *h = bpf_map_lookup_elem(&hists, &dev);
+	struct hists *h;
 
+	if (stage >= N_STAGES || !ns)
+		return 0;
+	h = bpf_map_lookup_elem(&hists, &dev);
 	if (!h)
-		return;
+		return 0;
 	/* rw 经 hash map 中转后 verifier 丢失 rw_of 的 0..2 界，须重钳，
 	 * 否则 h->*[*][...] 的相对偏移无界，load 时报 unbounded access */
 	if (rw > 2)
 		rw = 2;
-	if (ns < 1)
-		ns = 1;
 	h->count[rw][stage]++;
 	h->total_ns[rw][stage] += ns;
-	h->bucket[rw][stage][log2_u64(ns)]++;
+	h->bucket[rw][stage][log2_u64(ns) & (N_BUCKETS - 1)]++;
+	return 0;
 }
 
 static __always_inline __u32 rw_of(__u32 cmd_flags)
@@ -490,8 +495,7 @@ int BPF_KPROBE(kp_blk_mq_end_request, struct request *rq)
 
 #pragma unroll
 		for (i = 0; i < N_STAGES; i++)
-			if (d[i])
-				hist_add(info->dev, info->rw, i, d[i]);
+			hist_add(info->dev, info->rw, i, d[i]);
 
 		modep = bpf_map_lookup_elem(&cfg, &zero);
 		if (!modep)
