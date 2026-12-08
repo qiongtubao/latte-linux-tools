@@ -1,0 +1,37 @@
+# autotools
+autom4te.cache/
+aclocal.m4
+configure
+config.h
+config.h.in
+config.log
+config.status
+stamp-h1
+config.guess
+config.sub
+compile
+depcomp
+install-sh
+ltmain.sh
+missing
+Makefile
+Makefile.in
+m4/libtool.m4
+*.dirstamp
+.deps/
+build-aux/
+
+# 构建产物(全部在 build/, vmlinux.h 为构建期生成不入库)
+build/
+libcommon.a
+*.o
+*.a
+
+# 可执行文件与骨架
+nvme_latency
+src/*.skel.h
+src/vmlinux.h
+src/.vmlinux.krel
+
+# 备份
+*.bak

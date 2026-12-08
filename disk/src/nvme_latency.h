@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: GPL-2.0
+ * BPF 与用户态共享的定义 */
+#ifndef NVME_LATENCY_H
+#define NVME_LATENCY_H
+
+#define N_STAGES 9
+#define N_BUCKETS 64 /* log2(ns)，桶 [2^b, 2^(b+1)) */
+#define N_RW 3 /* 0=read 1=write 2=other */
+
+enum {
+	STAGE_V2Q = 0, /* VFS 提交 -> Q（FS 处理耗时） */
+	STAGE_Q2I, /* Q -> I */
+	STAGE_A2I, /* A(remap) -> I（仅 DM 层叠时有效） */
+	STAGE_I2D, /* I -> D */
+	STAGE_D2S, /* D -> S */
+	STAGE_S2C, /* S -> C */
+	STAGE_D2C, /* D -> C */
+	STAGE_Q2C, /* Q -> C */
+	STAGE_V2C, /* V -> C（vfs 起点总延迟） */
+};
+
+struct hists {
+	__u64 count[N_RW][N_STAGES];
+	__u64 total_ns[N_RW][N_STAGES];
+	__u64 bucket[N_RW][N_STAGES][N_BUCKETS];
+	/* 队列并发：S 时采样当前在途请求数 */
+	__u64 depth[N_RW][N_BUCKETS];
+	__u64 depth_sum[N_RW];
+	__u64 depth_max[N_RW];
+};
+
+/* 慢请求明细事件（ringbuf）：一次完成的完整阶段耗时 */
+struct slow_evt {
+	__u64 ts;          /* 完成时刻 bpf_ktime_get_ns */
+	__u64 total;       /* 总延迟（V2C，无 V 则 Q2C） */
+	__u64 d[N_STAGES]; /* 各阶段耗时 ns，0=该阶段不可用 */
+	__u32 dev;         /* dev_t 编码 major<<20|minor */
+	__u32 rw;          /* 0=read 1=write 2=other */
+	__u64 sector;
+	__u32 bytes;
+	__u32 _pad;
+};
+
+#endif
