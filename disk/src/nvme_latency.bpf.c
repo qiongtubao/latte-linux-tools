@@ -99,6 +99,20 @@ struct {
 	__type(value, struct hists);
 } hists SEC(".maps");
 
+/* 直方图太大，不能在 BPF 栈上构造初值。 */
+static const struct hists empty_hist = {};
+
+static __always_inline struct hists *get_device_hist(__u32 dev)
+{
+	struct hists *h = bpf_map_lookup_elem(&hists, &dev);
+
+	if (h)
+		return h;
+	/* 并发执行时保留其他 CPU 已创建的直方图及其样本。 */
+	bpf_map_update_elem(&hists, &dev, &empty_hist, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&hists, &dev);
+}
+
 /* 明细模式：0=hist 直方图（默认）1=max 破纪录即报 2=top 阈值上报 */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -173,7 +187,7 @@ __noinline int hist_add(__u32 dev, __u32 rw, __u64 stage, __u64 ns)
 
 	if (stage >= N_STAGES || !ns)
 		return 0;
-	h = bpf_map_lookup_elem(&hists, &dev);
+	h = get_device_hist(dev);
 	if (!h)
 		return 0;
 	/* rw 经 hash map 中转后 verifier 丢失 rw_of 的 0..2 界，须重钳，
@@ -437,7 +451,7 @@ int BPF_KPROBE(kp_blk_mq_start_request, struct request *rq)
 			/* 同 hist_add：hash 中转丢界，先钳到 0..2 */           \
 			if (rw > 2)                                           \
 				rw = 2;                                       \
-			h = bpf_map_lookup_elem(&hists, &info->dev);          \
+			h = get_device_hist(info->dev);                       \
 			if (h) {                                              \
 				h->depth[rw][log2_u64(d)]++;                  \
 				h->depth_sum[rw] += d;                        \
