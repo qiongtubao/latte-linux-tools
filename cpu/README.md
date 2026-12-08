@@ -59,11 +59,17 @@ sudo ./perf_hotspots.sh -t 60 1234
 sudo ./cpu_collect.sh -t 30
 ```
 
-默认采集 10 秒。终端和 `summary.txt` 会列出最忙的核、软中断分类的窗口次数
-和每秒速率，以及全机 perf 热点前 25 条。完整热点报告见 `perf-report.txt`，
-进程和线程的采样记录见 `pidstat.txt`。需要追调用栈时可用
-`perf report -i <输出目录>/perf.data`。如果缺少 sysstat 或 perf 权限，
-`status.txt` 会列出缺失项，内核计数器快照仍会保留。
+默认采集 10 秒。终端和 `summary.txt` 自动列出最忙的 CPU、中断来源、
+CPU 占用与切换最多的线程，以及 8 条活跃热点和简短调用栈。完整数据保存在
+同一目录下，含 `mpstat.txt`、`pidstat.txt`、`perf-report.txt` 和 `perf.data`。
+工具缺失或权限不足时，`status.txt` 会列出缺失项。
+
+用 `-r` 可以读取已有目录并打印同一份精简报告。可用 `-c` 筛选 perf 的任务名，
+或用 `-s` 筛选函数名，多个名称用逗号分隔。
+
+```sh
+sudo ./cpu_collect.sh -r /tmp/cpu-collect.XXXXXX
+```
 
 ## 3. runqlat — 调度延迟（唤醒 → 上 CPU）
 
