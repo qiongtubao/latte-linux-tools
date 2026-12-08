@@ -1,0 +1,16 @@
+/Makefile
+/Makefile.in
+/aclocal.m4
+/autom4te.cache/
+/build/
+/build-aux/
+/config.log
+/config.status
+/configure
+/conftest.bpf.*
+/net_stats
+/netns_stats
+/net-tools-*.tar.gz
+.deps/
+*.o
+*.dirstamp

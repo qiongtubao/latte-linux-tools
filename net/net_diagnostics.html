@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux 网络性能排查手册</title>
+<style>
+:root{color-scheme:light dark;--ink:#0f2430;--muted:#415b69;--paper:#f5f8fa;--card:#fff;--line:#cbd8de;--accent:#00646a}
+@media(prefers-color-scheme:dark){:root{--ink:#e7f2f6;--muted:#b6cbd4;--paper:#102028;--card:#162b35;--line:#355361;--accent:#88e1df}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.65 system-ui,sans-serif}
+main{width:min(1120px,100%);margin:auto;padding:44px clamp(16px,4vw,48px)}
+header{border-bottom:1px solid var(--line);padding-bottom:20px}h1{font-size:clamp(2rem,4vw,3rem);line-height:1.15;margin:0 0 16px}
+h2{font-size:1.55rem;margin:2.1rem 0 .65rem}h3{font-size:1.08rem;margin:1.25rem 0 .25rem}
+p{margin:.5rem 0 1rem}header p{max-width:49rem;color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:18px}a{color:var(--accent);text-underline-offset:.2em}
+.table{overflow:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;background:var(--card)}
+th,td{text-align:left;vertical-align:top;padding:12px 15px;border-bottom:1px solid var(--line)}tr:last-child td{border-bottom:0}
+thead th{background:var(--paper);white-space:nowrap}tbody th{min-width:9rem}tbody tr:last-child th{border-bottom:0}
+code,pre{font-family:ui-monospace,monospace;font-size:.92em}pre{background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:auto;padding:14px 18px}
+li{margin:.45rem 0}footer{margin-top:2rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Linux 网络性能排查手册</h1>
+<p>从接口吞吐和错误开始，沿网卡队列、硬中断、NAPI、软中断、发送队列和协议栈定位瓶颈。每次采样选择一张网卡，同时观察主机 CPU 和当前网络命名空间的协议计数。</p>
+<nav aria-label="目录"><a href="#metrics">统计指标</a><a href="#diagnose">如何定位</a><a href="#use">如何使用</a><a href="#pid">进程与容器</a><a href="#sources">数据口径</a></nav>
+</header>
+<section id="metrics">
+<h2>常用统计和采集方法</h2>
+<div class="table" tabindex="0" role="region" aria-label="网络统计指标表">
+<table>
+<thead><tr><th scope="col">位置</th><th scope="col">指标与采集方法</th><th scope="col">能帮助确认的问题</th></tr></thead>
+<tbody>
+<tr><th scope="row">网卡与链路</th><td><code>RTM_GETLINK / IFLA_STATS64</code> 取 RX/TX 字节、包、错误、丢弃和 RX missed/CRC/FIFO 等明细。两次计数差除以实际秒数得到 pps，字节差乘 8 后除以秒数得到 bit/s。链路协商速率可用时，分别计算 RX/TX 占用率。<code>carrier_up/down</code> 用于发现采样窗口内的链路切换。</td><td>链路容量、收包缓冲耗尽、链路抖动、物理层错误。</td></tr>
+<tr><th scope="row">网卡队列与硬中断</th><td>通过设备 sysfs 的 <code>msi_irqs</code> 或 <code>irq</code> 确认 IRQ，按 <code>/proc/interrupts</code> 中 IRQ 与 CPU 对计数做差。<code>ethtool -S</code> 补充驱动与队列计数，<code>-l/-x/-g/-c</code> 分别检查通道、RSS、环大小与中断合并。</td><td>IRQ 与队列负载是否集中，是否有特定 RX 队列缺缓冲。共享 IRQ 需要结合驱动确认。</td></tr>
+<tr><th scope="row">NAPI 和软中断</th><td><code>napi:napi_poll</code> 按接口和 CPU 统计 poll 次数、work 和 <code>budget &gt; 0 &amp;&amp; work &gt;= budget</code> 的次数。<code>/proc/softirqs</code> 提供主机每 CPU 的 NET_RX/NET_TX 次数。eBPF 用 <code>softirq_entry/exit</code> 配对统计每 CPU 处理耗时。</td><td>某个 CPU 上软中断忙、NAPI 多次用满预算。线程化 NAPI 也可能出现在 NAPI 计数中。</td></tr>
+<tr><th scope="row">接收软件队列</th><td><code>/proc/net/softnet_stat</code> 的前 3 列为十六进制累计计数，分别是 processed、dropped、time_squeeze。按样本做差。新版内核支持从第 13 列读取 CPU ID。</td><td>软件 backlog 丢弃，以及 NET_RX 处理达到本轮时间或包数限制。</td></tr>
+<tr><th scope="row">发送队列与驱动</th><td>eBPF 统计 <code>net_dev_queue</code>、<code>net_dev_xmit</code>、驱动返回的 <code>NETDEV_TX_BUSY</code> 和可用时的发送超时。用 <code>tc -s qdisc</code> 确认 backlog、drops、overlimits 和 requeues。</td><td>区分发送排队、限速和驱动背压。驱动返回成功表示接受 skb。</td></tr>
+<tr><th scope="row">协议栈与丢包事件</th><td>eBPF 用 <code>netif_receive_skb</code> 计数接收事件，用 <code>skb:kfree_skb</code> 按 skb 所指接口和内核 reason 汇总。<code>/proc/net/snmp</code> 和 <code>/proc/net/snmp6</code> 提供当前网络命名空间的 TCP 重传、IPv4 和 IPv6 UDP 错误增量。<code>ss -ti</code> 查看连接的 RTT、重传与拥塞窗口。</td><td>区分主机软件丢包、UDP socket 缓冲压力和 TCP 连接异常。</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="diagnose">
+<h2>如何判断瓶颈位置</h2>
+<ol>
+<li><strong>链路带宽或物理层</strong>　同一方向吞吐持续接近协商速率时，对照对端端口吞吐。若 CRC 或 carrier 切换增量同时异常，检查链路两端、光模块或线缆。</li>
+<li><strong>网卡接收缓冲或队列</strong>　RX missed/FIFO 增长时，查看驱动每队列的 no-buffer/missed 类计数，再对照 RSS、IRQ 分布和 NAPI 用满预算的 CPU。</li>
+<li><strong>主机接收处理</strong>　同一个 CPU 上 NET_RX 耗时、time_squeeze 或 softnet dropped 持续增长时，检查该 CPU 的 IRQ/RPS 分布和 NAPI poll 工作量。</li>
+<li><strong>发送排队或驱动背压</strong>　出现 TX busy、超时或接口 TX drop 时，查看 qdisc backlog、requeues 与驱动队列计数。overlimits 在整形器中也可能是正常限速记账。</li>
+<li><strong>协议栈、连接或远端路径</strong>　检查 UDP 接收缓冲错误、软件丢包 reason 和 TCP 重传。再用 <code>ss -ti</code> 与对端观测缩小范围。</li>
+</ol>
+</section>
+<section id="use">
+<h2>如何使用工具</h2>
+<h3>编译与采样</h3>
+<p>构建沿用 <code>../disk</code> 的 Autotools 和 libbpf CO-RE 流程。bpftool 从内核 BTF 生成 <code>vmlinux.h</code>，Clang 生成 BPF 对象，bpftool 生成 skeleton。</p>
+<p>需要 Autoconf、Automake、pkg-config、带 BPF 后端的 Clang、bpftool 和 libbpf 开发文件（≥ 0.6）。默认读取 <code>/sys/kernel/btf/vmlinux</code>，可通过 <code>./configure --with-vmlinux-btf=/path/to/vmlinux</code> 指定生成头文件所用的 BTF。</p>
+<pre><code>./autogen.sh
+./configure
+make -j
+ip -br link
+sudo ./net_stats -d eth0 -i 1 -n 10
+./net_stats -d eth0 -i 1 -n 10 --no-bpf
+sudo ./net_stats -d eth0 --irq 42 --irq 43 -i 1</code></pre>
+<p>默认每秒输出一次，直到 Ctrl+C，<code>-n</code> 指定采样次数。第一份输出需要等一个完整采样窗口。<code>--no-bpf</code> 保留链路、硬中断、软中断次数、softnet 和协议计数。<code>--irq</code> 补充手工确认的 IRQ，可重复指定。要比较多个接口，可同时启动多个实例。</p>
+<h3>阅读输出</h3>
+<p><code>TRAFFIC</code> 给出吞吐和 pps，其他计数通常是本窗口增量。<code>NIC_IRQ</code> 和 <code>HOST_CPU</code> 帮助定位繁忙 CPU，<code>EBPF</code> 汇总接口事件，<code>SOFTIRQ_TIME</code> 给出主机每 CPU 的软中断耗时和耗时占采样窗口的比例。<code>SIGNAL</code> 标出可继续核查的线索，链路利用率提示阈值为单方向 90%。</p>
+<h3>按症状交叉检查</h3>
+<pre><code>dev=eth0
+ip -s -s link show dev "$dev"
+ethtool "$dev"
+ethtool -S "$dev"
+ethtool -l "$dev"
+ethtool -x "$dev"
+ethtool -g "$dev"
+ethtool -c "$dev"
+tc -s qdisc show dev "$dev"
+ss -ti
+cat /proc/interrupts
+cat /proc/softirqs</code></pre>
+<p>ethtool 的驱动统计可在同一窗口首尾各读一次，比较对应字段的增量。云主机、虚拟接口和部分驱动可能只提供其中一些数据。</p>
+</section>
+<section id="pid">
+<h2>看全机收发、指定进程与容器网卡</h2>
+<h3>进程的网络 socket 收发</h3>
+<pre><code>sudo ./net_stats -i 1 -n 10
+sudo ./net_stats -p 1234 -i 1 -n 10</code></pre>
+<p>省略 <code>-p</code> 和 <code>-d</code> 时输出 <code>GLOBAL SOCKET I/O</code>，汇总同一 Linux 内核下各网络命名空间的进程收发。指定 <code>-p</code> 时，使用当前 <code>/proc</code> 可见的 PID，只统计该进程及其线程，进程退出时结束采样。两种模式都需要 eBPF 和 <code>sock_send_length</code>、<code>sock_recv_length</code> 两个内核事件。</p>
+<p>每行 <code>TX</code> 或 <code>RX</code> 包含窗口内的字节数、字节速率、调用数、错误数以及非阻塞操作返回 <code>EAGAIN</code> 的次数。字节来自 IPv4/IPv6 socket 操作的返回值，涵盖回环通信。UNIX socket、窥读 <code>MSG_PEEK</code>、错误队列 <code>MSG_ERRQUEUE</code>、TCP 重传、协议头和未触发这两个事件的 I/O 不计入。带 <code>MSG_TRUNC</code> 的数据报接收可能报告完整数据报长度。</p>
+<h3>容器的网卡</h3>
+<pre><code>sudo ./netns_stats -p 5678 -d eth0 -i 1 -n 10
+sudo ./netns_stats -p 5678 -d eth0 --no-bpf -n 1</code></pre>
+<p>使用宿主机看到的容器进程 PID 和容器内的接口名。<code>netns_stats</code> 只进入目标网络命名空间，接口和协议计数覆盖该命名空间中的流量。硬中断、软中断和 softnet 仍是主机级数据。跨命名空间时，工具使用目标命名空间内的接口查询读取速率，可通过 <code>--irq</code> 提供已确认的宿主机 IRQ。</p>
+</section>
+<section id="sources">
+<h2>数据口径</h2>
+<ul>
+<li>硬中断、软中断和 softnet 属于主机观测，协议计数属于当前网络命名空间。接口 eBPF 事件按命名空间与 ifindex 筛选。多个接口可能共享同一个设备或 IRQ。</li>
+<li>吞吐采用接口字节计数，线上帧间隙等开销可能未记入。虚拟设备或协商速率未知时可能没有链路占用率。</li>
+<li>GRO/GSO 会改变 skb 事件与线速包数的对应关系。收包事件按触发时的 skb 接口归属，桥接等路径在重入接收处理时可能多次触发。<code>kfree_skb</code> 只统计触发该事件且能够关联接口的 skb，网卡内部丢包由设备或驱动计数反映。不同层的丢弃计数可能重叠。</li>
+<li>软中断计时为 entry 到 exit 的经过时间，可能包含插入的硬中断或调度时间。NAPI 用满预算是压力线索，需要结合同一窗口的吞吐、丢包和 CPU 分布。</li>
+<li>可用指标取决于权限、目标内核和驱动。旧内核没有 drop reason 字段时仅显示未知原因计数。无法挂载的探针会明确提示，其他可用来源继续采集。</li>
+</ul>
+</section>
+<footer>参考资料　
+<a href="https://docs.kernel.org/networking/statistics.html">Linux 接口统计</a> ·
+<a href="https://docs.kernel.org/networking/scaling.html">Linux 网络扩展机制</a> ·
+<a href="https://docs.kernel.org/networking/napi.html">NAPI</a> ·
+<a href="https://github.com/torvalds/linux/tree/master/include/trace/events">内核 tracepoints</a> ·
+<a href="https://man7.org/linux/man-pages/man2/setns.2.html">setns(2)</a>
+</footer>
+</main>
+</body>
+</html>
