@@ -539,12 +539,22 @@ static __always_inline struct rq_info *get_rq(struct request *rq)
 	return bpf_map_lookup_elem(&rq_map, &key);
 }
 
+static __always_inline __s64 *queue_counter(struct queue_counts *counts,
+					     __u64 rw, bool dispatched)
+{
+	/* 旧 verifier 会丢掉栈重载值的范围。让编译器保留访问前的检查。 */
+	asm volatile("" : "+r"(rw));
+	if (rw >= N_RW)
+		return 0;
+	return dispatched ? &counts->inflight[rw] : &counts->waiting[rw];
+}
+
 static __always_inline struct queue_counts *
 enter_queue(__u64 key, const struct rq_info *info, bool dispatched)
 {
 	struct queue_owner owner = {
 		.dev = info->dev,
-		.rw = info->rw < N_RW ? info->rw : N_RW - 1,
+		.rw = info->rw,
 	};
 	void *requests = dispatched ? (void *)&active_requests : (void *)&waiting_requests;
 	struct queue_counts *counts = bpf_map_lookup_elem(&queues, &owner.dev);
@@ -558,7 +568,9 @@ enter_queue(__u64 key, const struct rq_info *info, bool dispatched)
 		if (!counts)
 			return 0;
 	}
-	n = dispatched ? &counts->inflight[owner.rw] : &counts->waiting[owner.rw];
+	n = queue_counter(counts, owner.rw, dispatched);
+	if (!n)
+		return 0;
 	/* 先加计数，再发布记录。发布失败要撤销本次加计数。 */
 	__sync_fetch_and_add(n, 1);
 	if (bpf_map_update_elem(requests, &key, &owner, BPF_NOEXIST)) {
@@ -580,13 +592,14 @@ static __always_inline void leave_queue(__u64 key, bool dispatched)
 		return;
 	dev = owner->dev;
 	rw = owner->rw;
-	if (rw >= N_RW || bpf_map_delete_elem(requests, &key))
+	if (bpf_map_delete_elem(requests, &key))
 		return;
 	counts = bpf_map_lookup_elem(&queues, &dev);
 	if (!counts)
 		return;
-	n = dispatched ? &counts->inflight[rw] : &counts->waiting[rw];
-	__sync_fetch_and_add(n, -1);
+	n = queue_counter(counts, rw, dispatched);
+	if (n)
+		__sync_fetch_and_add(n, -1);
 }
 
 /* I: 请求进入调度器队列 */
