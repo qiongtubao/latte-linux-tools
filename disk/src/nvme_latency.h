@@ -5,12 +5,14 @@
 
 #define N_STAGES 9
 #define N_BUCKETS 64 /* log2(ns)，桶 [2^b, 2^(b+1)) */
+#define DEPTH_LINEAR_BUCKETS 32 /* 深度 1..32 精确分桶，以上按 log2 */
+#define DEPTH_LOG_BASE 5 /* log2(DEPTH_LINEAR_BUCKETS) */
 #define N_RW 3 /* 0=read 1=write 2=other */
 
 enum {
 	STAGE_V2Q = 0, /* VFS 提交 -> Q（FS 处理耗时） */
 	STAGE_Q2I, /* Q -> I */
-	STAGE_A2I, /* A(remap) -> I（仅 DM 层叠时有效） */
+	STAGE_A2I, /* A(remap) -> I（仅发生 remap 时有效） */
 	STAGE_I2D, /* I -> D */
 	STAGE_D2S, /* D -> S */
 	STAGE_S2C, /* S -> C */
@@ -23,7 +25,7 @@ struct hists {
 	__u64 count[N_RW][N_STAGES];
 	__u64 total_ns[N_RW][N_STAGES];
 	__u64 bucket[N_RW][N_STAGES][N_BUCKETS];
-	/* 队列并发：S 时采样当前在途请求数 */
+	/* 队列并发：D 时采样当前在途请求数 */
 	__u64 depth[N_RW][N_BUCKETS];
 	__u64 depth_sum[N_RW];
 	__u64 depth_max[N_RW];

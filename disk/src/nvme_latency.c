@@ -62,13 +62,12 @@ static inline int bpf_map__get_next_key(struct bpf_map *map, const void *key,
 #define MAX_DEVS 64
 
 /* BTF 回调原型有一个额外的前置 data 参数，raw tracepoint 上下文没有它。 */
-static int insert_request_arg(const struct btf *btf)
+static int trace_request_arg(const struct btf *btf, const char *type)
 {
 	const struct btf_type *proto, *arg, *pointee;
 	int id, nargs;
 
-	id = btf__find_by_name_kind(btf, "btf_trace_block_rq_insert",
-				   BTF_KIND_TYPEDEF);
+	id = btf__find_by_name_kind(btf, type, BTF_KIND_TYPEDEF);
 	if (id <= 0)
 		return -1;
 	id = btf__resolve_type(btf, id);
@@ -104,6 +103,32 @@ static int attach_prog(struct bpf_program *prog, struct bpf_link **slot)
 	return 0;
 }
 
+static void attach_vfs(struct nvme_latency_bpf *skel)
+{
+#define ATTACH_VFS(fn)                                                        \
+	do {                                                                   \
+		int err = attach_prog(skel->progs.krp_v_##fn,                    \
+				      &skel->links.krp_v_##fn);                 \
+		if (!err)                                                      \
+			err = attach_prog(skel->progs.kp_v_##fn,                \
+					  &skel->links.kp_v_##fn);             \
+		if (err) {                                                     \
+			bpf_link__destroy(skel->links.krp_v_##fn);              \
+			skel->links.krp_v_##fn = NULL;                         \
+			fprintf(stderr, "跳过 VFS 探针 %s: %s\n",             \
+				#fn, strerror(-err));                         \
+		}                                                              \
+	} while (0)
+
+	ATTACH_VFS(vfs_read);
+	ATTACH_VFS(vfs_write);
+	ATTACH_VFS(vfs_readv);
+	ATTACH_VFS(vfs_writev);
+	ATTACH_VFS(vfs_iocb_iter_read);
+	ATTACH_VFS(vfs_iocb_iter_write);
+#undef ATTACH_VFS
+}
+
 static const char *attach_insert(struct nvme_latency_bpf *skel, int arg)
 {
 	int err;
@@ -136,8 +161,8 @@ static const char *stage_names[N_STAGES] = {
 	"V2Q", "Q2I", "A2I", "I2D", "D2S", "S2C", "D2C", "Q2C", "V2C",
 };
 static const char *stage_desc[N_STAGES] = {
-	"FS处理(V->Q)", "调度器等待(Q->I)", "remap到插入(A->I)",
-	"调度到下发(I->D)", "块层到驱动(D->S)", "硬件/设备耗时(S->C)",
+	"FS处理(V->Q)", "块层到插入(Q->I)", "remap到插入(A->I)",
+	"调度到下发(I->D)", "块层到驱动(D->S)", "驱动入口到完成(S->C)",
 	"下发到完成(D->C)", "块层总延迟(Q->C)", "VFS总延迟(V->C)",
 };
 static const char *rw_names[N_RW] = { "READ ", "WRITE", "OTHER" };
@@ -401,9 +426,8 @@ static void diff_bucket(unsigned long long *out, const unsigned long long *cur,
 		out[b] = cur[b] > prev[b] ? cur[b] - prev[b] : 0;
 }
 
-/* 分位数（桶 [2^b,2^(b+1)) 线性插值）；us=true 时输出微秒 */
-static double percentile_raw(const unsigned long long *buckets, double target,
-			     int us)
+/* 延迟分位数（桶 [2^b,2^(b+1)) 线性插值，单位微秒）。 */
+static double percentile(const unsigned long long *buckets, double target)
 {
 	unsigned long long total = 0, cum = 0;
 
@@ -418,20 +442,31 @@ static double percentile_raw(const unsigned long long *buckets, double target,
 		double span = b ? (double)(1ULL << b) : 1.0;
 		if (cum + buckets[b] >= target) {
 			double frac = (target - cum) / buckets[b];
-			return (lo + frac * span) / (us ? 1000.0 : 1.0);
+			return (lo + frac * span) / 1000.0;
 		}
 		cum += buckets[b];
 	}
-	return (double)(1ULL << (N_BUCKETS - 1)) / (us ? 1000.0 : 1.0);
+	return (double)(1ULL << (N_BUCKETS - 1)) / 1000.0;
 }
 
-static double percentile(const unsigned long long *buckets, double target)
+static unsigned long long depth_percentile(const unsigned long long *buckets,
+					   double target)
 {
-	return percentile_raw(buckets, target, 1);
+	unsigned long long cum = 0;
+
+	for (int b = 0; b < N_BUCKETS; b++) {
+		cum += buckets[b];
+		if (cum < target)
+			continue;
+		if (b < DEPTH_LINEAR_BUCKETS)
+			return b + 1;
+		if (b == DEPTH_LINEAR_BUCKETS)
+			return DEPTH_LINEAR_BUCKETS + 1;
+		return 1ULL << (b - DEPTH_LINEAR_BUCKETS + DEPTH_LOG_BASE);
+	}
+	return 0;
 }
-/* 周期报告：每读/写方向一张表，输出各阶段 COUNT/AVG/P50/P99/MAX，
- * 末行 DEPTH 为 S 时采样的在途请求数分布（AVG 即平均队列长度，
- * MAX 为启动以来峰值，其余数值为本周期） */
+/* 延迟单位为微秒，DEPTH 单独以请求数展示。 */
 static void print_device_report(const struct hists *prev, const struct hists *cur)
 {
 	for (int rw = 0; rw < N_RW; rw++) {
@@ -440,7 +475,7 @@ static void print_device_report(const struct hists *prev, const struct hists *cu
 		for (int s = 0; s < N_STAGES; s++)
 			if (cur->count[rw][s] > prev->count[rw][s])
 				any = 1;
-		if (cur->depth_sum[rw] > prev->depth_sum[rw])
+		if (memcmp(cur->depth[rw], prev->depth[rw], sizeof(cur->depth[rw])))
 			any = 1;
 		if (!any)
 			continue;
@@ -472,8 +507,7 @@ static void print_device_report(const struct hists *prev, const struct hists *cu
 			       percentile(buckets, n * 0.99),
 			       (double)(1ULL << (bmax + 1)) / 1000.0);
 		}
-		/* 队列并发：S 时采样的在途请求数分布（MAX 为启动以来峰值） */
-		if (cur->depth_sum[rw] > prev->depth_sum[rw]) {
+		{
 			unsigned long long dsum = cur->depth_sum[rw] -
 						  prev->depth_sum[rw];
 			unsigned long long buckets[N_BUCKETS], dn = 0;
@@ -482,12 +516,13 @@ static void print_device_report(const struct hists *prev, const struct hists *cu
 			for (int b = 0; b < N_BUCKETS; b++)
 				dn += buckets[b];
 			if (dn)
-				printf("%-5s %-20s %8llu %10.1f %10.1f %10.1f %10.1f\n",
-				       "DEPTH", "驱动队列在途数", dn,
-				       (double)dsum / dn,
-				       percentile_raw(buckets, dn * 0.5, 0),
-				       percentile_raw(buckets, dn * 0.99, 0),
-				       (double)cur->depth_max[rw]);
+				printf("DEPTH (请求数)  COUNT=%llu AVG=%.1f P50=%llu P99=%llu MAX=%llu\n",
+				       dn, (double)dsum / dn,
+				       depth_percentile(buckets, dn * 0.5),
+				       depth_percentile(buckets, dn * 0.99),
+				       cur->depth_max[rw]);
+			else
+				printf("DEPTH (请求数)  COUNT=0\n");
 		}
 	}
 }
@@ -504,8 +539,8 @@ int main(int argc, char **argv)
 	int err;
 	bool have_remap = false;
 	struct btf *btf;
-	int insert_arg = -1;
-	const char *insert_probe;
+	int insert_arg = -1, requeue_arg = -1;
+	const char *insert_probe, *complete_probe = "block_rq_complete";
 	struct ring_buffer *rb;
 	int mode_armed = 0;
 	__u64 top_thresh = 0;
@@ -551,7 +586,8 @@ int main(int argc, char **argv)
 	btf = libbpf_find_kernel_btf();
 #endif
 	if (!libbpf_get_error(btf)) {
-		insert_arg = insert_request_arg(btf);
+		insert_arg = trace_request_arg(btf, "btf_trace_block_rq_insert");
+		requeue_arg = trace_request_arg(btf, "btf_trace_block_rq_requeue");
 		have_remap = (LIBBPF_MAJOR_VERSION > 0 || LIBBPF_MINOR_VERSION >= 7) &&
 			     btf__find_by_name_kind(btf, "btf_trace_block_bio_remap",
 						    BTF_KIND_TYPEDEF) > 0;
@@ -564,6 +600,10 @@ int main(int argc, char **argv)
 				  insert_arg == 0);
 	bpf_program__set_autoload(skel->progs.raw_block_rq_insert_legacy,
 				  insert_arg == 1);
+	bpf_program__set_autoload(skel->progs.raw_block_rq_requeue,
+				  requeue_arg == 0);
+	bpf_program__set_autoload(skel->progs.raw_block_rq_requeue_legacy,
+				  requeue_arg == 1);
 	err = nvme_latency_bpf__load(skel);
 	if (err) {
 		fprintf(stderr, "load: %s\n", strerror(-err));
@@ -580,6 +620,20 @@ int main(int argc, char **argv)
 				     sizeof(targets[i]), &one, sizeof(one),
 				     0);
 	}
+	err = attach_prog(skel->progs.raw_block_rq_complete,
+			  &skel->links.raw_block_rq_complete);
+	if (err) {
+		fprintf(stderr, "block_rq_complete 挂载不可用 (%s)，"
+			"尝试 blk_mq_end_request（仅单个完成）\n", strerror(-err));
+		err = attach_prog(skel->progs.kp_blk_mq_end_request,
+				  &skel->links.kp_blk_mq_end_request);
+		if (err) {
+			fprintf(stderr, "blk_mq_end_request 挂载失败: %s\n",
+				strerror(-err));
+			goto fail;
+		}
+		complete_probe = "blk_mq_end_request";
+	}
 	insert_probe = attach_insert(skel, insert_arg);
 	/* 将挂载返回的 link 交给 skeleton，退出时统一释放。 */
 	for (int i = 0; i < skel->skeleton->prog_cnt; i++) {
@@ -589,6 +643,9 @@ int main(int argc, char **argv)
 		const char *name = bpf_program__name(p);
 
 		if (!bpf_program__autoload(p) ||
+		    !strncmp(name, "kp_v_", 5) || !strncmp(name, "krp_v_", 6) ||
+		    p == skel->progs.raw_block_rq_complete ||
+		    p == skel->progs.kp_blk_mq_end_request ||
 		    p == skel->progs.raw_block_rq_insert ||
 		    p == skel->progs.raw_block_rq_insert_legacy ||
 		    p == skel->progs.kp_blk_mq_insert_request)
@@ -597,7 +654,10 @@ int main(int argc, char **argv)
 		if (!err)
 			continue;
 		if (p == skel->progs.tp_block_bio_remap ||
-		    !strncmp(name, "kp_v_", 5) || !strncmp(name, "kp_s_", 5)) {
+		    p == skel->progs.kp_blk_mq_free_request ||
+		    p == skel->progs.raw_block_rq_requeue ||
+		    p == skel->progs.raw_block_rq_requeue_legacy ||
+		    !strncmp(name, "kp_s_", 5)) {
 			fprintf(stderr, "跳过可选探针 %s (%s): %s\n",
 				name, sec, strerror(-err));
 			continue;
@@ -606,11 +666,15 @@ int main(int argc, char **argv)
 			name, sec, strerror(-err));
 		goto fail;
 	}
+	attach_vfs(skel);
+	if (!skel->links.raw_block_rq_requeue &&
+	    !skel->links.raw_block_rq_requeue_legacy)
+		fprintf(stderr, "block_rq_requeue 未挂载，在途计数将保留到请求完成\n");
 	printf("已挂载: submit_bio_noacct(Q)%s blk_mq_start_request(D) "
-	       "blk_mq_end_request(C)，I 阶段: %s\n"
+	       "%s(C)，I 阶段: %s\n"
 	       "每 %d 秒输出一次区间统计（按设备分节），Ctrl-C 退出\n",
 	       skel->links.tp_block_bio_remap ? " block_bio_remap(A)" : "",
-	       insert_probe,
+	       complete_probe, insert_probe,
 	       env.interval);
 	if (env.mode == 1)
 		printf("明细模式 max：首周期建立各阶段基线，之后仅打印破纪录请求的完整阶段耗时\n");
@@ -635,7 +699,6 @@ int main(int argc, char **argv)
 		have = bpf_map__get_next_key(skel->maps.hists, NULL, &next,
 					     sizeof(next));
 		while (!have && n_seen < MAX_DEVS) {
-			__u32 infl;
 			__u64 n = 0;
 			char name[256];
 
@@ -649,7 +712,6 @@ int main(int argc, char **argv)
 			printf("  %s(%u:%u): inflight=%llu", name,
 			       next >> 20, next & 0xfffff,
 			       (unsigned long long)n);
-			(void)infl;
 			n_seen++;
 			key = next;
 			have = bpf_map__get_next_key(skel->maps.hists, &key,
