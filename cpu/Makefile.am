@@ -34,7 +34,7 @@ PROGS = cpu_switch cpu_usage softirq_dist numa_topo runqlat cpufreq
 
 # ---------- 用户态(automake 原生管理: 编译/链接/清理) ----------
 bin_PROGRAMS = $(PROGS)
-dist_bin_SCRIPTS = perf_hotspots.sh
+dist_bin_SCRIPTS = perf_hotspots.sh cpu_collect.sh
 
 # 公共组件静态库(组件形式: 各工具只链公共库)
 noinst_LIBRARIES = libcommon.a
