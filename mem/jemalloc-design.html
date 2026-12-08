@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jemalloc Heap Dump 分析器设计</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172936; background: #edf2f2; }
+  body { margin: 0; }
+  header { padding: 3rem max(1.25rem, calc((100% - 58rem)/2)); background: #142e39; color: #fff; }
+  header p { margin-bottom: 0; color: #c1e0df; }
+  main { max-width: 58rem; margin: auto; padding: 1.5rem 1.25rem 3rem; }
+  section { background: white; margin-bottom: 1rem; padding: 1.15rem 1.5rem; border-radius: .75rem; }
+  h1, h2 { margin-top: 0; }
+  p, li { line-height: 1.65; }
+  a { color: #006258; }
+  code { background: #e7f2ef; padding: .12em .25em; }
+  pre { background: #e7f2ef; padding: 1rem; overflow: auto; }
+  th, td { padding: .55rem; text-align: left; border-bottom: 1px solid #d6e0e0; }
+  table { width: 100%; border-collapse: collapse; }
+</style>
+</head>
+<body>
+<header>
+  <h1>jemalloc Heap Dump 分析器</h1>
+  <p>从一次快照找出占用最大的分配栈，从两次快照找出仍存活的分配增长。</p>
+</header>
+<main>
+<section>
+  <h2>功能</h2>
+  <ul>
+    <li>读取 Linux jemalloc 的 <code>heap_v2</code> 文本文件和 gzip 压缩文件，汇总全进程或指定 dump 线程的样本。</li>
+    <li>按分配栈列出热点，可按存活字节、存活对象、累计字节或累计对象排序。</li>
+    <li>比较基线与当前快照，展示各栈的带符号差值，按变化绝对值排名。</li>
+    <li>输出终端文本、JSON 或带搜索和完整调用栈的离线 HTML 报告。</li>
+    <li>通过显式提供的本机 ELF 文件可选解析函数名和源码行。缺少文件或调试符号时仍显示可用的模块及偏移。</li>
+  </ul>
+</section>
+<section>
+  <h2>解析与指标</h2>
+  <p>首行记录格式版本和平均采样间隔。首个 <code>@</code> 之前是快照汇总，之后每个 <code>@</code> 开启一个调用栈，帧顺序从分配点到调用者。全进程读取每个栈的 <code>t*</code> 行，按线程分析时读取指定的 <code>tN</code> 行。头部线程行可附带名称。文件末尾的 <code>MAPPED_LIBRARIES:</code> 提供采样进程的映射地址。</p>
+  <table>
+    <thead><tr><th>选项</th><th>对应计数</th></tr></thead>
+    <tbody>
+      <tr><td><code>inuse-bytes</code></td><td>快照时仍存活的采样分配字节数</td></tr>
+      <tr><td><code>inuse-objects</code></td><td>快照时仍存活的采样分配对象数</td></tr>
+      <tr><td><code>alloc-bytes</code></td><td>启用累计统计时记录的累计采样字节数</td></tr>
+      <tr><td><code>alloc-objects</code></td><td>启用累计统计时记录的累计采样对象数</td></tr>
+    </tbody>
+  </table>
+  <p>输出直接使用 dump 记录的计数。启用 <code>prof_unbias</code> 的 jemalloc 会在写出 dump 前按采样概率校正，工具沿用写出的数值。比较快照时应使用相同的采样及校正配置。进程 RSS、arena 保留页和未经过 jemalloc 的分配需要其他数据源。累计字段全为零时，单凭 dump 无法确认是否启用了 <code>prof_accum</code>。</p>
+</section>
+<section>
+  <h2>地址归一化与符号化</h2>
+  <p>回溯地址按返回地址处理，查找时取 <code>PC - 1</code>。文件映射中的帧以模块路径和文件偏移组成身份，文件偏移为修正地址减去映射起点再加映射文件偏移。共享库或 PIE 的加载基址变化时，同一构建的栈仍可对齐。无文件映射的帧保留绝对地址，跨进程时可能无法对齐。</p>
+  <p>符号化从显式提供的同一构建 ELF 中读取可执行 <code>PT_LOAD</code>，把文件偏移换算为 ELF 虚拟地址后交给 <code>addr2line</code>。报告不会从 dump 路径自动打开二进制文件。比较跨构建的快照前应确认二进制一致，路径相同无法证明构建相同。</p>
+</section>
+<section>
+  <h2>差分与报告</h2>
+  <p>选择同一指标和线程后，按完整的归一化栈合并快照。每行差值为当前值减去基线值，两边任何一边缺失时该边按零处理。工具校验两侧采样间隔一致。指定线程时，线程编号必须至少出现在一侧，跨进程比较时需要确认编号的含义。</p>
+  <p>汇总使用快照头部的计数，热点使用逐栈计数。两者不一致时在报告中提示。差分中同一个栈的增长只能证明样本净变化，定位泄漏时应结合相同负载下的多次快照。</p>
+</section>
+<section>
+  <h2>命令行</h2>
+  <pre>./jemalloc_dump.py current.heap
+./jemalloc_dump.py current.heap.gz --base before.heap --top 30
+./jemalloc_dump.py current.heap --thread 3 --metric inuse-objects --format json
+./jemalloc_dump.py current.heap --binary /prod/bin/app=./app --output report.html</pre>
+  <p>Python 3.9 或以上。可选符号化需要 GNU <code>readelf</code> 和 <code>addr2line</code>。<code>--top 0</code> 输出所有非零项。</p>
+</section>
+<section>
+  <h2>格式参考</h2>
+  <ul>
+    <li><a href="https://jemalloc.net/jemalloc.3.html#heap_profile_format">jemalloc 手册中的 heap profile 格式</a></li>
+    <li><a href="https://github.com/jemalloc/jemalloc/blob/dev/bin/jeprof.in">jeprof 实现</a></li>
+    <li><a href="https://github.com/jemalloc/jemalloc/blob/5.3.0/src/prof_data.c">jemalloc 5.3.0 的计数与 dump 写入实现</a></li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux 内存与 NUMA 采集与排障手册</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #172936; background: #edf2f2; }
+body { margin: 0; }
+header { background: #14343c; color: white; }
+header div, main { max-width: 64rem; margin: auto; padding: 1.4rem; }
+header div { padding-block: 2rem; }
+header p { color: #c1e0df; margin-bottom: 0; }
+main section { padding: 1.2rem 1.4rem; background: white; border-radius: .75rem; margin-bottom: 1rem; }
+h1, h2 { margin-top: 0; }
+p, li, td { line-height: 1.6; }
+nav { margin-bottom: 1.2rem; display: flex; flex-wrap: wrap; gap: .6rem 1.15rem; }
+a { color: #006258; }
+.table-wrap, pre { overflow: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: .6rem; border-bottom: 1px solid #d6e0e0; }
+th, code, pre { background: #e7f2ef; }
+code { padding-inline: .15em; }
+pre { padding: 1rem; }
+</style>
+</head>
+<body>
+<header><div>
+  <h1>Linux 内存与 NUMA 采集与排障手册</h1>
+  <p>从可用内存、回收和压力入手，再定位到 NUMA 节点、进程或 cgroup。</p>
+</div></header>
+<main>
+<nav aria-label="章节">
+  <a href="#sources">采集路径</a>
+  <a href="#build">构建与内核兼容</a>
+  <a href="#accounting">报表口径</a>
+  <a href="#usage">运行与读数</a>
+  <a href="#verify">开发与验证</a>
+</nav>
+<section id="sources">
+  <h2>采集路径</h2>
+  <p>沿用 <code>../disk</code> 的 C 用户态程序、Autoconf/Automake 构建和 libbpf skeleton。procfs、sysfs 和 cgroup v2 提供容量、拓扑与累计计数，eBPF 补充回收和内存整理的延迟分布。普通用户可采集有权限读取的系统指标，挂载 eBPF 通常使用 root。</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>范围</th><th>内核接口</th><th>采集内容</th></tr></thead>
+    <tbody>
+      <tr><td>主机容量</td><td><code>/proc/meminfo</code></td><td>总量、可用量、空闲、匿名页、缓存、脏页、回写、内核内存、Swap 与 HugeTLB。</td></tr>
+      <tr><td>主机活动与压力</td><td><code>/proc/vmstat</code>、<code>/proc/pressure/memory</code></td><td>缺页、Swap 换入换出、直接回收和 kswapd 回收、refault、压缩整理、THP、OOM、自动 NUMA 平衡与 PSI。</td></tr>
+      <tr><td>内存操作延迟</td><td>eBPF raw tracepoint</td><td>分别配对直接回收、memcg 回收、内存整理的 begin/end，按周期输出次数、平均值、P50 和 P99。</td></tr>
+      <tr><td>高阶空闲块</td><td><code>/proc/buddyinfo</code></td><td>按节点和 zone 记录各 order 上的空闲块数量。</td></tr>
+      <tr><td>NUMA 节点</td><td><code>/sys/devices/system/node/node*/{cpulist,distance,meminfo,numastat}</code></td><td>CPU 拓扑、节点距离、容量与页分配位置，支持按节点筛选。</td></tr>
+      <tr><td>指定进程</td><td><code>/proc/PID/{status,numa_maps,smaps_rollup}</code></td><td>RSS、匿名/文件/共享内存构成、Swap、CPU/内存允许集合及页驻留分布。可显式读取 PSS。</td></tr>
+      <tr><td>指定 cgroup v2</td><td><code>memory.{current,min,low,high,max,peak,swap.current,swap.max,stat,events,events.local,pressure,numa_stat}</code>、<code>cpuset.{cpus,mems}.effective</code></td><td>当前用量、保护和限制、回收与 OOM 事件、PSI、各节点的内存构成。</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+<section id="build">
+  <h2>构建与内核兼容</h2>
+  <pre><code>./autogen.sh &amp;&amp; ./configure &amp;&amp; make
+./configure CLANG=clang-18 BPFTOOL=/usr/sbin/bpftool
+./configure --with-vmlinux-btf=/path/to/vmlinux
+./configure --without-vmlinux-btf
+make envcheck</code></pre>
+  <p><code>configure</code> 实际编译 BPF 对象并生成测试骨架，探测 clang BPF 后端、bpftool skeleton 和 libbpf（0.6 或以上）。构建优先从内核 BTF 生成 <code>vmlinux.h</code>，BTF 缺失或当前工具链无法读取时使用内置兼容头。探针使用 raw tracepoint 名称与基础 BPF 指令，只依赖时间戳、任务 ID 和 map helper，避免读取会随内核变化的 tracepoint 参数或内核结构字段。</p>
+  <p>运行时逐组挂载探针，缺失任何一端就禁用该组。任务退出探针清理未完成的配对。禁用或无权挂载 eBPF 时，其他系统采集继续运行并标明可用性。<code>--require-bpf</code> 可要求至少一组延迟探针成功挂载。Linux 版本号相同的发行版也可能启用不同的内核功能，工具以实际挂载结果为准。</p>
+</section>
+<section id="accounting">
+  <h2>报表口径</h2>
+  <ul>
+    <li><b>容量。</b>全机使用量按 <code>MemTotal − MemAvailable</code> 显示。节点 <code>MemUsed</code> 来自节点自己的 <code>meminfo</code>，包含该节点已分配给缓存的内存。<code>meminfo</code> 中的 <code>kB</code> 按 1024 字节换算，HugeTLB 页数保留为个数。</li>
+    <li><b>计数器。</b>首个快照显示累计值并建立基线。后续相邻快照使用单调时钟的实际时间差计算增量和每秒速率。某字段缺失或计数回退时，该字段本周期的增量不可用。<code>pswpin/pswpout</code>、回收及 NUMA 分配计数保留为页，major fault、OOM 和整理等按事件解释。</li>
+    <li><b>延迟。</b>按任务和事件类型匹配 begin/end，同类型嵌套时只计最外层。回收和整理可能阻塞同一个请求，各组耗时分别解读。使用 per-CPU log₂ 纳秒直方图，P50/P99 显示桶下界。各 CPU 的累计直方图依次读取，周期边界可能有轻微偏差。<code>unmatched_end</code> 统计缺少起点的结束事件，例如采集启动时已经在途的操作。<code>--pid</code> 筛选进程快照，延迟统计使用全机口径。</li>
+    <li><b>PSI。</b><code>some</code> 表示至少一个任务因内存压力停顿，<code>full</code> 表示所有非空闲任务同时因内存压力停顿。<code>avg10/60/300</code> 为内核维护的百分比。周期百分比为 <code>Δtotal_us ÷ (Δ秒 × 1,000,000) × 100</code>。</li>
+    <li><b>NUMA。</b><code>numa_hit/miss/foreign</code> 按分配策略的首选节点解释，<code>local_node/other_node</code> 按分配时 CPU 所在节点解释。每周期的跨节点分配占比为 <code>Δother_node ÷ (Δlocal_node + Δother_node)</code>。它衡量页分配位置，硬件远端访问延迟和带宽需要另测。距离值是内核拓扑的相对值。</li>
+    <li><b>驻留分布。</b>进程 <code>numa_maps</code> 的 <code>Nn</code> 计数按 VMA 汇总，用每行的 <code>kernelpagesize_kB</code> 换算驻留字节。缺页尺寸的 VMA 仍计页数，字节汇总标记为部分数据。共享页和多次映射可以重复出现在统计中。cgroup 的 <code>memory.numa_stat</code> 已使用字节，分类可能互相包含。</li>
+    <li><b>cgroup。</b><code>memory.events</code> 包含子 cgroup 的事件，<code>memory.events.local</code> 使用当前 cgroup 口径。<code>memory.stat</code> 沿用内核定义，例如 <code>anon</code> 是字节，<code>pgfault</code> 是次数。<code>max</code> 表示没有配置上限。</li>
+    <li><b>Buddy。</b>第 <code>k</code> 阶的一个块包含 <code>2^k</code> 个基本页。高阶块计数可辅助判断连续页可用性，分配还受 zone 水位、迁移类型和内存策略限制。</li>
+  </ul>
+</section>
+<section id="usage">
+  <h2>运行与读数</h2>
+  <pre><code>./mem_collect --no-bpf                  # 主机和 NUMA 节点快照
+sudo ./mem_collect -i 2 -n 5             # 即时快照后，每 2 秒采样一次，共 5 份
+./mem_collect --no-bpf --node 0 --pid 1234 --smaps
+sudo ./mem_collect --cgroup /sys/fs/cgroup/my-service.scope -i 5 --json &gt; mem.jsonl</code></pre>
+  <p>同一命令可重复指定 <code>--node</code> 和 <code>--pid</code>。节点筛选作用于节点和 Buddy 区段，其余区段保留原本的范围。终端突出常用指标，JSON 每行保存一个完整快照及可计算的周期差分。文本中的 <code>—</code> 和 JSON 中的 <code>null</code> 表示字段不可用。内核缺少可选接口、进程退出或权限不足时，同时记录来源和错误。</p>
+  <ol>
+    <li>内存偏紧时，将 <code>MemAvailable</code> 与 PSI、直接回收、Swap 一起看，区分容量紧张和已经影响任务执行的压力。</li>
+    <li>服务出现 OOM 或抖动时，将 cgroup 的 <code>memory.current</code>、<code>memory.high/max</code> 与 <code>memory.events</code> 的增量对照。</li>
+    <li>排查 NUMA 分布时，先匹配节点 CPU 列表与进程允许集合，再查看进程驻留节点以及节点分配的周期变化。</li>
+  </ol>
+</section>
+<section id="verify">
+  <h2>验证</h2>
+  <p>clang 18 与 libbpf 1.3 通过内核 BTF 构建，clang 14 与 libbpf 0.6.1 通过兼容头构建。Linux 5.4、5.15、6.8 和 7.0 的双 NUMA 节点虚拟机均成功挂载三组探针，已观察到 memcg 回收和内存整理样本。本机还验证了普通用户降级、周期计数和 JSON Lines 输出。用构造样本校验了稀疏节点号、计数回退及不同页尺寸的换算。</p>
+  <ul>
+    <li><a href="https://docs.kernel.org/filesystems/proc.html">Linux 内核 procfs 文档</a></li>
+    <li><a href="https://docs.kernel.org/accounting/psi.html">Linux 内核 PSI 文档</a></li>
+    <li><a href="https://docs.kernel.org/admin-guide/numastat.html">Linux 内核 NUMA 分配统计文档</a></li>
+    <li><a href="https://docs.kernel.org/admin-guide/cgroup-v2.html">Linux 内核 cgroup v2 文档</a></li>
+  </ul>
+</section>
+</main>
+</body>
+</html>
