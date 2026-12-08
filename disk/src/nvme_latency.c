@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 // nvme_latency: 多块盘一起监控，周期打印各设备 I/O 阶段延迟与队列深度
+#define _GNU_SOURCE
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
 #include <argp.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,8 +60,6 @@ static inline int bpf_map__get_next_key(struct bpf_map *map, const void *key,
 
 #include "nvme_latency.h"
 #include "nvme_latency.skel.h"
-
-#define MAX_DEVS 64
 
 /* BTF 回调原型有一个额外的前置 data 参数，raw tracepoint 上下文没有它。 */
 static int trace_arg(const struct btf *btf, const char *type,
@@ -168,32 +168,117 @@ static const char *stage_desc[N_STAGES] = {
 };
 static const char *rw_names[N_RW] = { "READ ", "WRITE", "OTHER" };
 
-/* 设备名解析：读 /sys/block/<name>/dev 得到 major:minor */
+/* /sys/dev/block 同时覆盖整盘和分区。 */
 static void dev_name(unsigned dev, char *buf, size_t len)
 {
-	DIR *d = opendir("/sys/block");
-	struct dirent *e;
+	char path[64], target[512];
+	ssize_t n;
+	char *name;
 
 	buf[0] = '\0';
-	if (!d)
+	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u", dev >> 20,
+		 dev & 0xfffff);
+	n = readlink(path, target, sizeof(target) - 1);
+	if (n < 0)
 		return;
-	while ((e = readdir(d))) {
-		char path[512];
-		FILE *f;
-		unsigned maj, min;
+	target[n] = '\0';
+	name = strrchr(target, '/');
+	snprintf(buf, len, "%.*s", (int)(len - 1), name ? name + 1 : target);
+}
 
-		snprintf(path, sizeof(path), "/sys/block/%s/dev", e->d_name);
-		f = fopen(path, "r");
-		if (!f)
-			continue;
-		if (fscanf(f, "%u:%u", &maj, &min) == 2 &&
-		    (maj << 20 | min) == dev)
-			snprintf(buf, len, "%s", e->d_name);
-		fclose(f);
-		if (buf[0])
-			break;
+static bool read_sysfs_uint(const char *path, unsigned *n)
+{
+	FILE *file = fopen(path, "r");
+	bool ok;
+
+	if (!file)
+		return false;
+	ok = fscanf(file, "%u", n) == 1;
+	fclose(file);
+	return ok;
+}
+
+static void print_queue_limits(__u32 dev)
+{
+	char disk[64], mq_path[80], path[384];
+	unsigned nr_requests, hw_queues = 0, tag_queues = 0;
+	unsigned min_tags = 0, max_tags = 0, partition;
+	struct dirent *entry;
+	bool have_nr_requests;
+	DIR *mq;
+
+	snprintf(disk, sizeof(disk), "/sys/dev/block/%u:%u", dev >> 20,
+		 dev & 0xfffff);
+	snprintf(path, sizeof(path), "%s/partition", disk);
+	if (read_sysfs_uint(path, &partition))
+		strcat(disk, "/..");
+	snprintf(path, sizeof(path), "%s/queue/nr_requests", disk);
+	have_nr_requests = read_sysfs_uint(path, &nr_requests);
+	snprintf(mq_path, sizeof(mq_path), "%s/mq", disk);
+	mq = opendir(mq_path);
+	if (mq) {
+		while ((entry = readdir(mq))) {
+			unsigned tags;
+
+			if (entry->d_name[strspn(entry->d_name, "0123456789")])
+				continue;
+			hw_queues++;
+			snprintf(path, sizeof(path), "%s/%s/nr_tags", mq_path, entry->d_name);
+			if (!read_sysfs_uint(path, &tags))
+				continue;
+			if (!tag_queues || tags < min_tags)
+				min_tags = tags;
+			if (tags > max_tags)
+				max_tags = tags;
+			tag_queues++;
+		}
+		closedir(mq);
 	}
-	closedir(d);
+	if (!have_nr_requests && !hw_queues)
+		return;
+	printf("QUEUE_LIMITS");
+	if (have_nr_requests)
+		printf("  nr_requests=%u", nr_requests);
+	if (hw_queues)
+		printf("  hw_queues=%u", hw_queues);
+	if (hw_queues && tag_queues == hw_queues) {
+		printf("  tags/hctx=%u", min_tags);
+		if (min_tags != max_tags)
+			printf("..%u", max_tags);
+	}
+	printf("\n");
+}
+
+static void print_queue_count(const char *name, const __s64 *counts, bool available)
+{
+	__s64 total = 0;
+
+	printf("  %s=", name);
+	if (!available) {
+		printf("N/A");
+		return;
+	}
+	for (int rw = 0; rw < N_RW; rw++) {
+		if (counts[rw] < 0 || counts[rw] > MAX_TRACKED_REQUESTS) {
+			printf("无效");
+			return;
+		}
+		total += counts[rw];
+	}
+	if (total > MAX_TRACKED_REQUESTS) {
+		printf("无效");
+		return;
+	}
+	printf("%lld (R=%lld W=%lld O=%lld)", total, counts[0], counts[1], counts[2]);
+}
+
+static void remember_device(__u32 dev, __u32 *ids, int *n_seen)
+{
+	for (int i = 0; i < *n_seen; i++)
+		if (ids[i] == dev)
+			return;
+	if (*n_seen < MAX_DEVS)
+		ids[(*n_seen)++] = dev;
 }
 
 static const struct argp_option opts[] = {
@@ -527,6 +612,40 @@ static void print_device_report(const struct hists *prev, const struct hists *cu
 		}
 	}
 }
+static void print_vfs_read_report(struct bpf_map *map, struct vfs_read_counts *per_cpu,
+				  int n_cpus, struct vfs_read_counts *prev)
+{
+	struct vfs_read_counts cur = {}, delta;
+	__u64 total = 0, with_bio, no_bio, buffered;
+	__u32 zero = 0;
+
+	if (!per_cpu || bpf_map__lookup_elem(map, &zero, sizeof(zero), per_cpu,
+					     n_cpus * sizeof(*per_cpu), 0)) {
+		printf("VFS_READ (全机)  N/A\n");
+		return;
+	}
+	for (int cpu = 0; cpu < n_cpus; cpu++)
+		for (int r = 0; r < N_VFS_READ_RESULTS; r++)
+			cur.count[r] += per_cpu[cpu].count[r];
+	for (int r = 0; r < N_VFS_READ_RESULTS; r++) {
+		delta.count[r] = cur.count[r] - prev->count[r];
+		total += delta.count[r];
+	}
+	*prev = cur;
+	with_bio = delta.count[VFS_READ_WITH_BIO];
+	no_bio = delta.count[VFS_READ_NO_BIO];
+	buffered = with_bio + no_bio;
+	printf("VFS_READ (全机)  TOTAL=%llu BUFFERED_OK=%llu WITH_BIO=%llu NO_BIO=%llu NO_BIO%%=",
+	       total, buffered, with_bio, no_bio);
+	if (buffered)
+		printf("%.1f%%", 100.0 * no_bio / buffered);
+	else
+		printf("N/A");
+	printf("  DIRECT_OK=%llu OTHER_FILE=%llu RET_LE_ZERO=%llu UNPAIRED=%llu\n",
+	       delta.count[VFS_READ_DIRECT], delta.count[VFS_READ_OTHER_FILE],
+	       delta.count[VFS_READ_NO_DATA], delta.count[VFS_READ_UNPAIRED]);
+}
+
 /* 主流程：解析参数 -> 打开/加载/attach 骨架 -> 主循环（周期直方图 +
  * 明细事件上报），Ctrl-C 退出后释放资源 */
 int main(int argc, char **argv)
@@ -534,11 +653,13 @@ int main(int argc, char **argv)
 	struct nvme_latency_bpf *skel;
 	unsigned targets[MAX_DEVS];
 	int n_targets = 0;
-	struct hists prev[MAX_DEVS], cur[MAX_DEVS];
+	struct hists prev[MAX_DEVS], cur;
+	struct vfs_read_counts vfs_prev = {}, *vfs_per_cpu = NULL;
+	int n_cpus = 0;
 	__u32 dev_ids[MAX_DEVS];
 	int n_seen = 0;
 	int err;
-	bool have_remap = false;
+	bool have_remap = false, have_waiting;
 	struct btf *btf;
 	int insert_arg = -1, requeue_arg = -1, queue_arg = -1, split_arg = -1;
 	const char *insert_probe, *complete_probe = "block_rq_complete";
@@ -548,7 +669,6 @@ int main(int argc, char **argv)
 	__u64 top_thresh = 0;
 
 	memset(prev, 0, sizeof(prev));
-	memset(cur, 0, sizeof(cur));
 	memset(dev_ids, 0, sizeof(dev_ids));
 
 	err = argp_parse(&argp, argc, argv, 0, NULL, NULL);
@@ -578,8 +698,10 @@ int main(int argc, char **argv)
 		if (!dev)
 			goto fail;
 		targets[n_targets++] = dev;
+		remember_device(dev, dev_ids, &n_seen);
 	}
 	skel->rodata->filter_all = n_targets == 0;
+	skel->rodata->direct_open_flag = O_DIRECT;
 	if (n_targets)
 		printf("只统计 %d 个设备\n", n_targets);
 #ifdef HAVE_BTF__LOAD_VMLINUX_BTF
@@ -703,7 +825,21 @@ int main(int argc, char **argv)
 			name, sec, strerror(-err));
 		goto fail;
 	}
+	have_waiting = skel->links.kp_blk_mq_free_request &&
+		       (skel->links.raw_block_rq_insert ||
+			skel->links.raw_block_rq_insert_legacy ||
+			skel->links.kp_blk_mq_insert_request);
+	if (!have_waiting)
+		fprintf(stderr, "等待队列统计不可用，需要 I 阶段和 blk_mq_free_request 探针\n");
 	attach_vfs(skel);
+	if (skel->links.krp_v_vfs_read || skel->links.krp_v_vfs_readv ||
+	    skel->links.krp_v_vfs_iocb_iter_read) {
+		n_cpus = libbpf_num_possible_cpus();
+		if (n_cpus > 0)
+			vfs_per_cpu = calloc(n_cpus, sizeof(*vfs_per_cpu));
+		if (!vfs_per_cpu)
+			fprintf(stderr, "无法分配 VFS 读统计缓冲区\n");
+	}
 	if (!skel->links.raw_block_rq_requeue &&
 	    !skel->links.raw_block_rq_requeue_legacy)
 		fprintf(stderr, "block_rq_requeue 未挂载，在途计数将保留到请求完成\n");
@@ -733,41 +869,35 @@ int main(int argc, char **argv)
 
 		sleep(env.interval);
 		ring_buffer__poll(rb, 0);
-		printf("\n[%lu]", (unsigned long)time(NULL));
-		n_seen = 0;
-		have = bpf_map__get_next_key(skel->maps.hists, NULL, &next,
+		printf("\n[%lu]\n", (unsigned long)time(NULL));
+		print_vfs_read_report(skel->maps.vfs_reads, vfs_per_cpu, n_cpus, &vfs_prev);
+		have = bpf_map__get_next_key(skel->maps.queues, NULL, &next,
 					     sizeof(next));
-		while (!have && n_seen < MAX_DEVS) {
-			__s64 n = 0;
-			char name[256];
-
-			bpf_map__lookup_elem(skel->maps.hists, &next,
-					     sizeof(next), &cur[n_seen],
-					     sizeof(cur[n_seen]), 0);
-			dev_ids[n_seen] = next;
-			bpf_map__lookup_elem(skel->maps.inflight, &next,
-					     sizeof(next), &n, sizeof(n), 0);
-			dev_name(next, name, sizeof(name));
-			printf("  %s(%u:%u): inflight=", name,
-			       next >> 20, next & 0xfffff);
-			if (n < 0 || n > MAX_TRACKED_REQUESTS)
-				printf("无效");
-			else
-				printf("%lld", n);
-			n_seen++;
+		for (int i = 0; !have && i < MAX_DEVS; i++) {
+			remember_device(next, dev_ids, &n_seen);
 			key = next;
-			have = bpf_map__get_next_key(skel->maps.hists, &key,
+			have = bpf_map__get_next_key(skel->maps.queues, &key,
 						     &next, sizeof(next));
 		}
-		printf("\n");
 		for (int i = 0; i < n_seen; i++) {
-			char name[256] = "";
+			__u32 dev = dev_ids[i];
+			struct queue_counts counts = {};
+			char name[256];
 
-			dev_name(dev_ids[i], name, sizeof(name));
-			printf("\n=== %s (%u:%u) ===\n", name, dev_ids[i] >> 20,
-			       dev_ids[i] & 0xfffff);
-			print_device_report(&prev[i], &cur[i]);
-			prev[i] = cur[i];
+			dev_name(dev, name, sizeof(name));
+			bpf_map__lookup_elem(skel->maps.queues, &dev, sizeof(dev),
+					     &counts, sizeof(counts), 0);
+			printf("\n=== %s (%u:%u) ===\n", name, dev >> 20, dev & 0xfffff);
+			printf("QUEUES (请求数)");
+			print_queue_count("waiting", counts.waiting, have_waiting);
+			print_queue_count("inflight", counts.inflight, true);
+			printf("\n");
+			print_queue_limits(dev);
+			if (bpf_map__lookup_elem(skel->maps.hists, &dev, sizeof(dev),
+						 &cur, sizeof(cur), 0))
+				continue;
+			print_device_report(&prev[i], &cur);
+			prev[i] = cur;
 		}
 		if (env.mode && !mode_armed) {
 			__u32 zero = 0, one = (__u32)env.mode;
@@ -804,11 +934,13 @@ int main(int argc, char **argv)
 			print_topN(skel, &top_thresh);
 	}
 	ring_buffer__free(rb);
+	free(vfs_per_cpu);
 	free(evbuf);
 	nvme_latency_bpf__destroy(skel);
 	return 0;
 
 fail:
+	free(vfs_per_cpu);
 	nvme_latency_bpf__destroy(skel);
 	return 1;
 }

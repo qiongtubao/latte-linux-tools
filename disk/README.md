@@ -17,7 +17,19 @@ VFS   bio 提交  remap    请求插入  开始请求  完成
 | S2C | `*_queue_rq` → `block_rq_complete` | 驱动入口到块层完成 |
 | D2C / Q2C / V2C | — | 各起点总延迟 |
 
-每次 D 采样该设备的总在途请求数。READ/WRITE 下的 DEPTH 分别汇总由读/写下发触发的采样，单位是请求数。COUNT、AVG、P50、P99 为本周期统计，MAX 为启动以来的采样峰值。1～32 个请求的分位数精确分桶，更大深度显示所在桶的下界。报告头部的 `inflight` 为设备当前在途数。每次下发最多扣减一次，扣减发生在请求完成、重新排队或释放时。缺少重新排队探针时，计数保留到请求完成或释放。
+每块设备的 `QUEUES` 显示当前请求数，按读（R）、写（W）和其他（O）拆分：
+
+- `waiting` 统计已进入 I 或重新排队、尚未到 D 的请求。直发请求可能跳过 I，尚处于任务 plug 中的请求也可能未触发 I。插入或释放探针不可用时显示 `N/A`。
+- `inflight` 统计已到 D、尚未完成、重新排队或释放的请求。这是主机侧观测的在途数。缺少重新排队探针时，计数保留到请求完成或释放。
+- `QUEUE_LIMITS` 读取 sysfs。`nr_requests` 是块层请求分配配置，`hw_queues` 是 blk-mq 硬件上下文的数量，`tags/hctx` 是各硬件上下文的 tag 数或范围。tag 可能共享，实际可用并发还受驱动和设备影响。
+
+每次 D 也会采样该设备的总在途请求数。READ/WRITE 下的 `DEPTH` 分别汇总由读/写下发触发的采样，单位是请求数。COUNT、AVG、P50、P99 为本周期统计，MAX 为启动以来的采样峰值。1～32 个请求的分位数精确分桶，更大深度显示所在桶的下界。
+
+每个周期的 `VFS_READ (全机)` 按已观察到的 VFS 读函数返回计数。它覆盖成功挂载的 `vfs_read`、`vfs_readv` 和 `vfs_iocb_iter_read`，使用全机口径，`-d` 只筛选块设备报表。
+
+- `TOTAL` 为本周期观察到的读调用总数。`BUFFERED_OK` 统计返回正字节、能配对入口且没有以 `O_DIRECT` 打开的普通文件读。每次读只计一次，按是否在同一任务内观察到读 bio 分为 `WITH_BIO` 和 `NO_BIO`。
+- `NO_BIO = BUFFERED_OK - WITH_BIO`。`NO_BIO% = NO_BIO / BUFFERED_OK` 是粗略的缓存命中代理指标。预读、异步提交、伪文件以及部分命中都会影响这项指标。
+- `DIRECT_OK`、`OTHER_FILE`、`RET_LE_ZERO` 和 `UNPAIRED` 分别统计成功的 `O_DIRECT` 普通文件读、成功的其他文件读、返回值小于等于零的读、以及返回正字节但找不到匹配入口的读。这些调用计入 `TOTAL`。
 
 S 按驱动尝试挂载 `nvme_queue_rq`、`scsi_queue_rq`、`virtio_queue_rq`、`loop_queue_rq`，挂载失败时跳过对应探针。驱动可能在 `*_queue_rq` 内部调用 D，此时 S 早于 D。批量下发也可能绕过这些 S 探针。
 
@@ -45,11 +57,26 @@ sudo ./nvme_latency -d sda,nvme0n1,nvme1n1 # 或逗号分隔
 sudo ./nvme_latency -d sda -i 1            # 1s 间隔
 ```
 
-多盘：统计按设备分桶（hash keyed `dev_t`，上限 64 盘），每周期按设备分节打印各阶段延迟与 DEPTH 并发行，头部列出每个设备的实时在途数；设备号自动解析为 sysfs 名称。
+多盘：统计按设备分桶（hash keyed `dev_t`，上限 64 盘），每周期按设备分节打印队列快照、队列配置、阶段延迟和 DEPTH。设备号自动解析为 sysfs 名称。
 
-输出示例（每行为一个阶段一个读写方向）：
+也可以直接查看内核导出的在途计数和队列配置。以 `nvme1n1` 为例：
+
+```sh
+cat /sys/block/nvme1n1/inflight
+cat /sys/block/nvme1n1/queue/nr_requests
+awk '{print FILENAME, $1}' /sys/block/nvme1n1/mq/*/nr_tags
+```
+
+`inflight` 的两列为读、写，使用内核设备统计的记账口径。程序的等待数和下发在途数来自所挂载的探针，两者各自独立采样。
+
+输出示例：
 
 ```
+VFS_READ (全机)  TOTAL=105  BUFFERED_OK=100 WITH_BIO=20 NO_BIO=80 NO_BIO%=80.0%  DIRECT_OK=2 OTHER_FILE=1 RET_LE_ZERO=2 UNPAIRED=0
+
+=== nvme1n1 (259:3) ===
+QUEUES (请求数)  waiting=3 (R=2 W=1 O=0)  inflight=7 (R=6 W=1 O=0)
+QUEUE_LIMITS  nr_requests=1023  hw_queues=8  tags/hctx=1023
 --- READ ---
 STAGE 说明                  COUNT    AVG(us)    P50(us)    P99(us)    MAX上界(us)
 D2C   下发到完成(D->C)        128      95.3       88.0      190.0      256.0

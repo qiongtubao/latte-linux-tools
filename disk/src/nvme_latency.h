@@ -4,6 +4,7 @@
 #define NVME_LATENCY_H
 
 #define N_STAGES 9
+#define MAX_DEVS 64
 #define MAX_TRACKED_REQUESTS 65536
 #define N_BUCKETS 64 /* log2(ns)，桶 [2^b, 2^(b+1)) */
 #define DEPTH_LINEAR_BUCKETS 32 /* 深度 1..32 精确分桶，以上按 log2 */
@@ -20,6 +21,25 @@ enum {
 	STAGE_D2C, /* D -> C */
 	STAGE_Q2C, /* Q -> C */
 	STAGE_V2C, /* V -> C（vfs 起点总延迟） */
+};
+
+enum vfs_read_result {
+	VFS_READ_WITH_BIO,
+	VFS_READ_NO_BIO,
+	VFS_READ_OTHER_FILE,
+	VFS_READ_DIRECT,
+	VFS_READ_NO_DATA,
+	VFS_READ_UNPAIRED,
+	N_VFS_READ_RESULTS,
+};
+
+struct vfs_read_counts {
+	__u64 count[N_VFS_READ_RESULTS];
+};
+
+struct queue_counts {
+	__s64 waiting[N_RW];
+	__s64 inflight[N_RW];
 };
 
 struct hists {
