@@ -10,9 +10,10 @@
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/sysmacros.h>
-#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 /* libbpf >= 0.6 才有 libbpf_version.h；更老的 0.x 视为 0.0 */
 #if __has_include(<bpf/libbpf_version.h>)
@@ -57,14 +58,73 @@ static inline int bpf_map__get_next_key(struct bpf_map *map, const void *key,
 
 #define MAX_DEVS 64
 
-/* libbpf 0.x 的 bpf_program__attach 返回 link 指针，1.x 返回 fd；统一 <0 为失败 */
-static long attach_prog(struct bpf_program *p)
+/* BTF 回调原型有一个额外的前置 data 参数，raw tracepoint 上下文没有它。 */
+static int insert_request_arg(const struct btf *btf)
 {
-#if defined(LIBBPF_MAJOR_VERSION) && LIBBPF_MAJOR_VERSION >= 1
-	return (long)bpf_program__attach(p);
-#else
-	return (long)(intptr_t)bpf_program__attach(p);
-#endif
+	const struct btf_type *proto, *arg, *pointee;
+	int id, nargs;
+
+	id = btf__find_by_name_kind(btf, "btf_trace_block_rq_insert",
+				   BTF_KIND_TYPEDEF);
+	if (id <= 0)
+		return -1;
+	id = btf__resolve_type(btf, id);
+	if (id <= 0)
+		return -1;
+	arg = btf__type_by_id(btf, id);
+	if (!btf_is_ptr(arg))
+		return -1;
+	proto = btf__type_by_id(btf, arg->type);
+	if (!btf_is_func_proto(proto))
+		return -1;
+	nargs = btf_vlen(proto);
+	if (nargs != 2 && nargs != 3)
+		return -1;
+	arg = btf__type_by_id(btf, btf_params(proto)[nargs - 1].type);
+	if (!btf_is_ptr(arg))
+		return -1;
+	pointee = btf__type_by_id(btf, arg->type);
+	if (!btf_is_struct(pointee) ||
+	    strcmp(btf__name_by_offset(btf, pointee->name_off), "request"))
+		return -1;
+	return nargs - 2;
+}
+
+static int attach_prog(struct bpf_program *prog, struct bpf_link **slot)
+{
+	struct bpf_link *link = bpf_program__attach(prog);
+	int err = libbpf_get_error(link);
+
+	if (err)
+		return err;
+	*slot = link;
+	return 0;
+}
+
+static const char *attach_insert(struct nvme_latency_bpf *skel, int arg)
+{
+	int err;
+
+	if (arg == 0) {
+		err = attach_prog(skel->progs.raw_block_rq_insert,
+				  &skel->links.raw_block_rq_insert);
+	} else if (arg == 1) {
+		err = attach_prog(skel->progs.raw_block_rq_insert_legacy,
+				  &skel->links.raw_block_rq_insert_legacy);
+	} else {
+		err = -EOPNOTSUPP;
+	}
+	if (!err)
+		return "block_rq_insert";
+	fprintf(stderr, "block_rq_insert 挂载不可用 (%s)，尝试 blk_mq_insert_request\n",
+		strerror(-err));
+	err = attach_prog(skel->progs.kp_blk_mq_insert_request,
+			  &skel->links.kp_blk_mq_insert_request);
+	if (!err)
+		return "blk_mq_insert_request";
+	fprintf(stderr, "I 阶段禁用，跳过 Q2I/A2I/I2D（blk_mq_insert_request: %s）\n",
+		strerror(-err));
+	return "禁用";
 }
 
 static volatile sig_atomic_t exiting;
@@ -439,8 +499,10 @@ int main(int argc, char **argv)
 	__u32 dev_ids[MAX_DEVS];
 	int n_seen = 0;
 	int err;
-	int kv_maj, kv_min;
-	int have_remap;
+	bool have_remap = false;
+	struct btf *btf;
+	int insert_arg = -1;
+	const char *insert_probe;
 	struct ring_buffer *rb;
 	int mode_armed = 0;
 	__u64 top_thresh = 0;
@@ -474,49 +536,27 @@ int main(int argc, char **argv)
 		unsigned dev = resolve_dev(env.devs[i]);
 
 		if (!dev)
-			return 1;
+			goto fail;
 		targets[n_targets++] = dev;
 	}
 	skel->rodata->filter_all = n_targets == 0;
 	if (n_targets)
 		printf("只统计 %d 个设备\n", n_targets);
-	/* 老 libbpf（<0.6）不识别 "?" 前缀 section，显式指定程序类型，
-	 * 否则按 UNSPEC/SOCKET 加载直接 EINVAL */
-	{
-		struct bpf_program *p;
-
-		bpf_object__for_each_program(p, skel->obj) {
-			const char *sec = bpf_program__section_name(p);
-
-			if (sec[0] == '?')
-				sec++;
-			if (!strncmp(sec, "tp_btf/", 7)) {
-				bpf_program__set_type(p, BPF_PROG_TYPE_TRACING);
-				bpf_program__set_expected_attach_type(
-					p, BPF_TRACE_RAW_TP);
-			} else {
-				bpf_program__set_type(p, BPF_PROG_TYPE_KPROBE);
-			}
-		}
+	btf = btf__load_vmlinux_btf();
+	if (!libbpf_get_error(btf)) {
+		insert_arg = insert_request_arg(btf);
+		have_remap = (LIBBPF_MAJOR_VERSION > 0 || LIBBPF_MINOR_VERSION >= 7) &&
+			     btf__find_by_name_kind(btf, "btf_trace_block_bio_remap",
+						    BTF_KIND_TYPEDEF) > 0;
+		btf__free(btf);
 	}
-	/* A 阶段 tp_btf 需内核 >=5.5、内核 BTF 可用，且 libbpf >=0.7
-	 * （0.6 不识别 "?" 前缀 section，解析 attach btf_id 直接失败） */
-	kv_maj = kv_min = 0;
-	{
-		struct utsname u;
-
-		have_remap = uname(&u) == 0 &&
-			     sscanf(u.release, "%d.%d", &kv_maj, &kv_min) == 2 &&
-			     (kv_maj > 5 || (kv_maj == 5 && kv_min >= 5)) &&
-			     !access("/sys/kernel/btf/vmlinux", F_OK) &&
-			     (LIBBPF_MAJOR_VERSION > 0 ||
-			      LIBBPF_MINOR_VERSION >= 7);
-	}
-	if (!have_remap) {
+	if (!have_remap)
 		printf("A 阶段 block_bio_remap 禁用（内核/libbpf 不满足）\n");
-		bpf_program__set_autoload(skel->progs.tp_block_bio_remap,
-					  false);
-	}
+	bpf_program__set_autoload(skel->progs.tp_block_bio_remap, have_remap);
+	bpf_program__set_autoload(skel->progs.raw_block_rq_insert,
+				  insert_arg == 0);
+	bpf_program__set_autoload(skel->progs.raw_block_rq_insert_legacy,
+				  insert_arg == 1);
 	err = nvme_latency_bpf__load(skel);
 	if (err) {
 		fprintf(stderr, "load: %s\n", strerror(-err));
@@ -524,7 +564,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "提示: /sys/kernel/btf/vmlinux 不存在，"
 				"内核未开启 CONFIG_DEBUG_INFO_BTF，"
 				"CO-RE 程序无法加载\n");
-		return 1;
+		goto fail;
 	}
 	for (int i = 0; i < n_targets; i++) {
 		__u8 one = 1;
@@ -533,40 +573,37 @@ int main(int argc, char **argv)
 				     sizeof(targets[i]), &one, sizeof(one),
 				     0);
 	}
-	/* 逐程序 attach：跳过老内核禁用的 A 阶段，可选 SEC 失败不致命 */
-	err = 0;
-	{
-		struct bpf_program *p;
+	insert_probe = attach_insert(skel, insert_arg);
+	/* 将挂载返回的 link 交给 skeleton，退出时统一释放。 */
+	for (int i = 0; i < skel->skeleton->prog_cnt; i++) {
+		struct bpf_prog_skeleton *entry = &skel->skeleton->progs[i];
+		struct bpf_program *p = *entry->prog;
+		const char *sec = bpf_program__section_name(p);
+		const char *name = bpf_program__name(p);
 
-		bpf_object__for_each_program(p, skel->obj) {
-			const char *sec = bpf_program__section_name(p);
-			int fd;
-
-			if (!have_remap &&
-			    p == skel->progs.tp_block_bio_remap)
-				continue;
-			fd = attach_prog(p);
-			if (fd >= 0)
-				continue;
-			if (sec[0] == '?') {
-				fprintf(stderr, "跳过可选探针 %s (%s)\n",
-					bpf_program__name(p), sec);
-				continue;
-			}
-			fprintf(stderr, "attach %s (%s): %s\n",
-				bpf_program__name(p), sec, strerror(errno));
-			err = -1;
-			break;
+		if (!bpf_program__autoload(p) ||
+		    p == skel->progs.raw_block_rq_insert ||
+		    p == skel->progs.raw_block_rq_insert_legacy ||
+		    p == skel->progs.kp_blk_mq_insert_request)
+			continue;
+		err = attach_prog(p, entry->link);
+		if (!err)
+			continue;
+		if (p == skel->progs.tp_block_bio_remap ||
+		    !strncmp(name, "kp_v_", 5) || !strncmp(name, "kp_s_", 5)) {
+			fprintf(stderr, "跳过可选探针 %s (%s): %s\n",
+				name, sec, strerror(-err));
+			continue;
 		}
+		fprintf(stderr, "attach %s (%s): %s\n",
+			name, sec, strerror(-err));
+		goto fail;
 	}
-	if (err)
-		return 1;
-	printf("已挂载: vfs_read/write(V) submit_bio_noacct(Q) "
-	       "blk_mq_insert_request(I) blk_mq_start_request(D) "
-	       "*_queue_rq(S,按驱动可选) blk_mq_end_request(C)%s\n"
+	printf("已挂载: submit_bio_noacct(Q)%s blk_mq_start_request(D) "
+	       "blk_mq_end_request(C)，I 阶段: %s\n"
 	       "每 %d 秒输出一次区间统计（按设备分节），Ctrl-C 退出\n",
-	       have_remap ? " block_bio_remap(A)"
-			  : " (内核 <5.5，无 A 阶段)",
+	       skel->links.tp_block_bio_remap ? " block_bio_remap(A)" : "",
+	       insert_probe,
 	       env.interval);
 	if (env.mode == 1)
 		printf("明细模式 max：首周期建立各阶段基线，之后仅打印破纪录请求的完整阶段耗时\n");
@@ -577,7 +614,7 @@ int main(int argc, char **argv)
 			      NULL);
 	if (!rb) {
 		fprintf(stderr, "ring_buffer__new: %s\n", strerror(errno));
-		return 1;
+		goto fail;
 	}
 
 	while (!exiting) {
@@ -659,4 +696,8 @@ int main(int argc, char **argv)
 	free(evbuf);
 	nvme_latency_bpf__destroy(skel);
 	return 0;
+
+fail:
+	nvme_latency_bpf__destroy(skel);
+	return 1;
 }

@@ -4,28 +4,29 @@ eBPF（libbpf CO-RE）从 VFS 读写入口开始跟踪**任何块设备**（文�
 
 ```
 V ──> Q ──> [A] ──> I ──> D ──> S ──> C
-vfs_read/write  submit_bio_noacct  block_bio_remap  blk_mq_insert_request  blk_mq_start_request  *_queue_rq  blk_mq_end_request
+vfs_read/write  submit_bio_noacct  block_bio_remap  block_rq_insert  blk_mq_start_request  *_queue_rq  blk_mq_end_request
 ```
 
 | 阶段 | 挂载点 | 含义 |
 |---|---|---|
-| V2Q | `?kprobe/vfs_read[write][v]` → `submit_bio_noacct` | VFS 提交到块层（FS 处理耗时；每任务时间戳近似） |
-| Q2I | `submit_bio_noacct` → `blk_mq_insert_request` | bio 进块层到进调度器 |
-| A2I | `?tp_btf/block_bio_remap` → `blk_mq_insert_request` | remap 到插入（**仅 DM 层叠时 A 存在**，直连盘无 A） |
-| I2D | `blk_mq_insert_request` → `blk_mq_start_request` | 调度器内等待下发 |
+| V2Q | `vfs_read` / `vfs_write` / `vfs_readv` / `vfs_writev` → `submit_bio_noacct` | VFS 提交到块层（FS 处理耗时；每任务时间戳近似） |
+| Q2I | `submit_bio_noacct` → `block_rq_insert` | bio 进块层到进调度器 |
+| A2I | `block_bio_remap` → `block_rq_insert` | remap 到插入（**仅 DM 层叠时 A 存在**，直连盘无 A） |
+| I2D | `block_rq_insert` → `blk_mq_start_request` | 调度器内等待下发 |
 | D2S | `blk_mq_start_request` → `*_queue_rq` | 块层到驱动提交 |
 | S2C | `*_queue_rq` → `blk_mq_end_request` | 驱动提交 → 硬件/设备/中断完成 |
 | D2C / Q2C / V2C | — | 各起点总延迟 |
 
 队列并发：每次 S 提交时采样该设备在途请求数，输出 DEPTH 行（AVG/P50/P99 为区间分布，MAX 为启动以来峰值）；头部每周期打印当前在途数（per device）。
 
-S 按驱动可选挂载（libbpf `?kprobe` 前缀，符号不存在自动跳过）：`nvme_queue_rq`、`scsi_queue_rq`、`virtio_queue_rq`、`loop_queue_rq`。
+S 按驱动尝试挂载 `nvme_queue_rq`、`scsi_queue_rq`、`virtio_queue_rq`、`loop_queue_rq`，挂载失败时跳过对应探针。
 
 说明：
 - 文件系统读写最终落到块层才可见；页缓存命中不产生 I/O，天然不会出现。Q 起点即"文件系统真正下发 I/O"的时刻。
 - blktrace 的 **A（remap）只在 device-mapper 层叠时触发**，直连设备无此事件；需要时可挂 `block:block_bio_remap`。
 - merge/split 会改 bio key，这部分请求记不到 Q，退化为从 I/D 起算。
-- plug 批量路径不经过 `blk_mq_insert_request`，D 探针会补建跟踪条目。
+- I 阶段优先挂载 `block_rq_insert` raw tracepoint，挂载失败时尝试 `blk_mq_insert_request` kprobe。两者都不可用时，Q2I、A2I 和 I2D 无样本，其余阶段继续采集。
+- 请求绕过 I 阶段时，D 探针会补建跟踪条目并尝试关联已有的 bio 时间戳。
 - 直方图为 log2 桶（64 桶，[2^b, 2^(b+1)) ns），输出区间差分的 COUNT/AVG/P50/P99/MAX。
 
 ## 构建

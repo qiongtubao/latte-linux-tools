@@ -69,7 +69,7 @@ struct rq_info {
 	__u64 t_v; /* V：VFS 读写入口时刻（无则 0） */
 	__u64 t_q; /* Q：submit_bio_noacct 时刻 */
 	__u64 t_a; /* A：block_bio_remap 时刻（仅 DM 层叠） */
-	__u64 t_i; /* I：blk_mq_insert_request 时刻 */
+	__u64 t_i; /* I：请求进入调度队列的时刻 */
 	__u64 t_d; /* D：blk_mq_start_request 时刻 */
 	__u64 t_s; /* S：驱动 queue_rq 时刻 */
 	__u32 dev; /* dev_t（major<<20|minor） */
@@ -249,7 +249,7 @@ static __always_inline __u32 dev_of_rq(struct request *rq)
 
 /* V: VFS 层读写入口，记每任务时间戳（可选挂载，符号缺失跳过） */
 #define DEF_V_PROBE(fn)                                        \
-	SEC("?kprobe/" #fn)                                    \
+	SEC("kprobe/" #fn)                                     \
 	int BPF_KPROBE(kp_v_##fn)                              \
 	{                                                      \
 		__u64 ts = bpf_ktime_get_ns();                 \
@@ -288,7 +288,7 @@ int BPF_KPROBE(kp_submit_bio_noacct, struct bio *bio)
 }
 
 /* A: remap（仅 device-mapper 层叠触发；底层设备的新 key 下记录 remap 时刻） */
-SEC("?tp_btf/block_bio_remap")
+SEC("tp_btf/block_bio_remap")
 int BPF_PROG(tp_block_bio_remap, struct bio *bio, dev_t dev, sector_t from)
 {
 	struct bio_key k = {};
@@ -313,34 +313,59 @@ int BPF_PROG(tp_block_bio_remap, struct bio *bio, dev_t dev, sector_t from)
 	return 0;
 }
 
-/* I: 请求进入调度器队列 */
-SEC("kprobe/blk_mq_insert_request")
-int BPF_KPROBE(kp_blk_mq_insert_request, struct request *rq)
+/* 将 bio 时间戳转移到请求。未匹配的请求仍可统计后续阶段。 */
+static __always_inline void init_rq(struct rq_info *info, struct request *rq)
 {
-	struct rq_info new = {};
 	struct bio_key k = {};
 	struct bio_ts *t;
-	__u64 key = (__u64)rq;
 
-	new.dev = dev_of_rq(rq);
-	new.rw = rw_of(BPF_CORE_READ(rq, cmd_flags));
-	new.t_i = bpf_ktime_get_ns();
-	if (!dev_allowed(new.dev))
-		return 0;
-
-	k.dev = new.dev;
-	k.rw = new.rw;
+	info->rw = rw_of(BPF_CORE_READ(rq, cmd_flags));
+	k.dev = info->dev;
+	k.rw = info->rw;
 	k.bytes = BPF_CORE_READ(rq, __data_len);
 	k.sector = BPF_CORE_READ(rq, __sector);
 	t = bpf_map_lookup_elem(&bio_ts, &k);
 	if (t) {
-		new.t_v = t->t_v;
-		new.t_q = t->t_q;
-		new.t_a = t->t_a;
+		info->t_v = t->t_v;
+		info->t_q = t->t_q;
+		info->t_a = t->t_a;
 		bpf_map_delete_elem(&bio_ts, &k);
 	}
+}
+
+/* I: 请求进入调度器队列 */
+static __always_inline int record_insert(struct request *rq)
+{
+	struct rq_info new = {};
+	__u64 key = (__u64)rq;
+
+	new.dev = dev_of_rq(rq);
+	if (!dev_allowed(new.dev))
+		return 0;
+	new.t_i = bpf_ktime_get_ns();
+	init_rq(&new, rq);
 	bpf_map_update_elem(&rq_map, &key, &new, BPF_ANY);
 	return 0;
+}
+
+SEC("raw_tracepoint/block_rq_insert")
+int BPF_PROG(raw_block_rq_insert, struct request *rq)
+{
+	return record_insert(rq);
+}
+
+/* 旧 tracepoint 原型在 request 前还有一个 request_queue 参数。 */
+SEC("raw_tracepoint/block_rq_insert")
+int BPF_PROG(raw_block_rq_insert_legacy, struct request_queue *q,
+	     struct request *rq)
+{
+	return record_insert(rq);
+}
+
+SEC("kprobe/blk_mq_insert_request")
+int BPF_KPROBE(kp_blk_mq_insert_request, struct request *rq)
+{
+	return record_insert(rq);
 }
 
 /* D: 块层开始下发 */
@@ -351,14 +376,14 @@ int BPF_KPROBE(kp_blk_mq_start_request, struct request *rq)
 	struct rq_info *info = bpf_map_lookup_elem(&rq_map, &key);
 
 	if (!info) {
-		/* plug 批量路径不走 blk_mq_insert_request，这里补建条目 */
+		/* 请求绕过 I 或 I 未挂载时，在 D 建立条目并关联 bio。 */
 		struct rq_info new = {};
 
 		new.dev = dev_of_rq(rq);
-		new.rw = rw_of(BPF_CORE_READ(rq, cmd_flags));
 		new.t_d = bpf_ktime_get_ns();
 		if (!dev_allowed(new.dev))
 			return 0;
+		init_rq(&new, rq);
 		bpf_map_update_elem(&rq_map, &key, &new, BPF_NOEXIST);
 		return 0;
 	}
@@ -369,9 +394,9 @@ int BPF_KPROBE(kp_blk_mq_start_request, struct request *rq)
 }
 
 /* S: 驱动把命令提交到设备；各驱动 queue_rq 前两参一致 (hctx, bd)，
- * 全部可选（? 前缀），符号不存在自动跳过。提交时采样该设备在途深度。 */
+ * 用户态按驱动可选挂载。提交时采样该设备在途深度。 */
 #define DEF_S_PROBE(fn)                                                     \
-	SEC("?kprobe/" #fn)                                                     \
+	SEC("kprobe/" #fn)                                                      \
 	int BPF_KPROBE(kp_s_##fn, struct blk_mq_hw_ctx *hctx,                   \
 		       const struct blk_mq_queue_data *bd)                      \
 	{                                                                       \
@@ -415,6 +440,7 @@ int BPF_KPROBE(kp_blk_mq_start_request, struct request *rq)
 					h->depth_max[rw] = d;                 \
 			}                                                     \
 		}                                                             \
+		return 0;                                                       \
 	}
 
 DEF_S_PROBE(nvme_queue_rq)
@@ -448,13 +474,14 @@ int BPF_KPROBE(kp_blk_mq_end_request, struct request *rq)
 			d[STAGE_Q2I] = info->t_i - info->t_q;
 		if (info->t_i && info->t_a && info->t_i > info->t_a)
 			d[STAGE_A2I] = info->t_i - info->t_a;
-		if (info->t_d && info->t_i && now > info->t_d)
-			d[STAGE_I2D] = now - info->t_d;
+		if (info->t_i && info->t_d > info->t_i)
+			d[STAGE_I2D] = info->t_d - info->t_i;
+		if (info->t_d && now > info->t_d)
+			d[STAGE_D2C] = now - info->t_d;
 		if (info->t_s && info->t_d) {
 			if (info->t_s > info->t_d)
 				d[STAGE_D2S] = info->t_s - info->t_d;
 			d[STAGE_S2C] = now - info->t_s;
-			d[STAGE_D2C] = now - info->t_d;
 		}
 		if (info->t_q && now > info->t_q)
 			d[STAGE_Q2C] = now - info->t_q;
