@@ -13,6 +13,7 @@
 
 #include <bpf/bpf.h>
 #include <errno.h>
+#include <sys/resource.h>
 
 /* 全局退出标志: 信号置位, 各工具主循环轮询 */
 volatile sig_atomic_t g_exiting;
@@ -95,6 +96,28 @@ void now_str(char *buf, size_t len)
 	time_t t = time(NULL);
 
 	strftime(buf, len, "%H:%M:%S", localtime(&t));
+}
+
+void raise_bpf_memlock(void)
+{
+	const struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
+	struct rlimit limit;
+
+	if (getrlimit(RLIMIT_MEMLOCK, &limit) || limit.rlim_cur == RLIM_INFINITY)
+		return;
+
+	/* 旧内核通过 memlock 计量 BPF 对象，旧 libbpf 可能不自动调整。 */
+	if (!setrlimit(RLIMIT_MEMLOCK, &unlimited))
+		return;
+
+	/* 没有提高硬限制的权限时，仍可使用现有硬限制。 */
+	if (limit.rlim_cur < limit.rlim_max) {
+		limit.rlim_cur = limit.rlim_max;
+		if (!setrlimit(RLIMIT_MEMLOCK, &limit))
+			return;
+	}
+
+	fprintf(stderr, "无法提高 RLIMIT_MEMLOCK: %s\n", strerror(errno));
 }
 
 int compat_possible_cpus(void)

@@ -62,6 +62,7 @@ int main(int argc, char **argv)
 
 	skel = softirq_dist_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
+	raise_bpf_memlock();
 	if (softirq_dist_bpf__load(skel)) { fprintf(stderr, "load 失败(需 root/BPF 权限): %s\n", strerror(errno)); return 1; }
 	if (softirq_dist_bpf__attach(skel)) { fprintf(stderr, "attach 失败: %s\n", strerror(errno)); return 1; }
 

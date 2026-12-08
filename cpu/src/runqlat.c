@@ -46,6 +46,7 @@ int main(int argc, char **argv)
 
 	skel = runqlat_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
+	raise_bpf_memlock();
 	if (runqlat_bpf__load(skel)) {
 		fprintf(stderr, "load 失败: %s\n", strerror(errno));
 		runqlat_bpf__destroy(skel);

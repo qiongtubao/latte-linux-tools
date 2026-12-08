@@ -20,6 +20,10 @@
 
 #include "common/filter.bpf.h"
 
+char LICENSE[] SEC("license") = "GPL";
+
+/* comm 用 bpf_probe_read 复制，旧 verifier 要求直接读取 ctx 时使用原始基址。 */
+
 /* sched_switch tracepoint 将 TASK_REPORT_MAX (R+) 用作抢占标志。 */
 #define SCHED_PREEMPT_FLAG 0x100
 
@@ -130,7 +134,7 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 		struct task_stat *ts;
 
 		tk.pid = pid;
-		__builtin_memcpy(tk.comm, ctx->prev_comm, sizeof(tk.comm));
+		bpf_probe_read(tk.comm, sizeof(tk.comm), ctx->prev_comm);
 		ts = bpf_map_lookup_elem(&task_stat, &tk);
 		if (ts) {
 			if (st == 0 || ctx->prev_state == 0)
@@ -152,7 +156,7 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 			__u64 *pc, one = 1;
 
 			pk.pid = (__u32)ctx->next_pid;
-			__builtin_memcpy(pk.comm, ctx->next_comm, sizeof(pk.comm));
+			bpf_probe_read(pk.comm, sizeof(pk.comm), ctx->next_comm);
 			pc = bpf_map_lookup_elem(&preemptor, &pk);
 			if (pc)
 				(*pc)++;
@@ -177,7 +181,7 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 			struct offcpu_val *acc;
 
 			k.pid = npid;
-			__builtin_memcpy(k.comm, ctx->next_comm, sizeof(k.comm));
+			bpf_probe_read(k.comm, sizeof(k.comm), ctx->next_comm);
 			v.ns = now - *ts;
 			v.cnt = 1;
 			acc = bpf_map_lookup_elem(&offcpu_task, &k);

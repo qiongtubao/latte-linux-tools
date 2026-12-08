@@ -145,6 +145,7 @@ build/vmlinux.h        构建期由 bpftool 生成
 ## 内核运行条件
 
 - 目标内核需要启用 BPF syscall，并提供 CO-RE 所需的 BTF 和各工具对应的 tracepoint。CPU 频率事件是否可用还取决于平台。
+- 在依赖 memlock 计量 BPF 对象的内核上，工具会在加载前尝试提高当前进程的 `RLIMIT_MEMLOCK`。提高硬限制需要 `CAP_SYS_RESOURCE`。
 - `runqlat` 通过移位计算 log2 桶，BPF 程序无需有界循环。
 - 每 CPU 显示和 NUMA 拓扑的 CPU ID 上限为 511。per-CPU map 的读写缓冲按内核 possible CPU 数分配。
 - `make` 验证构建。具备 BPF 权限时，运行各工具以验证实际内核的 verifier、挂载和采样。

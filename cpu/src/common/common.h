@@ -43,6 +43,7 @@ bool tool_parse_opts(int argc, char **argv, struct tool_opts *o,
 /* ---------- 时间戳 ---------- */
 void now_str(char *buf, size_t len);	/* "HH:MM:SS" */
 
+void raise_bpf_memlock(void);
 int compat_possible_cpus(void);
 int set_task_filter(const struct tool_opts *opts, struct bpf_map *pid_map,
 		    struct bpf_map *enable_map);

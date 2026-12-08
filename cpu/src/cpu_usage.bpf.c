@@ -13,6 +13,8 @@
 
 #include "common/filter.bpf.h"
 
+char LICENSE[] SEC("license") = "GPL";
+
 /* 每 CPU 累计忙 ns(窗口内) */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -87,7 +89,8 @@ int sched_switch(struct trace_event_raw_sched_switch *ctx)
 			struct task_key k = {};
 
 			k.pid = pid;
-			__builtin_memcpy(k.comm, ctx->prev_comm, sizeof(k.comm));
+			/* 旧 verifier 要求直接读取 ctx 时使用原始基址。 */
+			bpf_probe_read(k.comm, sizeof(k.comm), ctx->prev_comm);
 			acc = bpf_map_lookup_elem(&task_oncpu, &k);
 			if (acc) {
 				acc->ns += v.ns;

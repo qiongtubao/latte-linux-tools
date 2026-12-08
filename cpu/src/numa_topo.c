@@ -132,6 +132,7 @@ int main(int argc, char **argv)
 
 	skel = numa_topo_bpf__open();
 	if (!skel) { fprintf(stderr, "open 失败: %s\n", strerror(errno)); return 1; }
+	raise_bpf_memlock();
 	if (numa_topo_bpf__load(skel)) {
 		fprintf(stderr, "load 失败: %s\n", strerror(errno));
 		numa_topo_bpf__destroy(skel);
