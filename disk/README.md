@@ -12,6 +12,7 @@ VFS   bio 提交  remap    请求插入  开始请求  完成
 | V2Q | `vfs_read` / `vfs_write` / `vfs_readv` / `vfs_writev` → `block_bio_queue` | 最近一次同任务、同方向 VFS 调用到 bio 入块层（另尝试挂载 `vfs_iocb_iter_read/write`） |
 | Q2I | `block_bio_queue` → `block_rq_insert` | bio 进块层到请求插入 |
 | A2I | `block_bio_remap` → `block_rq_insert` | remap 到插入（如分区映射或 DM 层叠） |
+| Q2D | `block_bio_queue` → 首次 `blk_mq_start_request` | 按完成请求统计从 bio 进入块层到首次下发的延迟，包含有 Q 的直发路径 |
 | I2D | `block_rq_insert` → `blk_mq_start_request` | 调度器内等待下发 |
 | D2S | `blk_mq_start_request` → `*_queue_rq` | 块层开始请求到驱动入口，仅 S 在 D 之后时统计 |
 | S2C | `*_queue_rq` → `block_rq_complete` | 驱动入口到块层完成 |
@@ -52,7 +53,22 @@ S 按驱动尝试挂载 `nvme_queue_rq`、`scsi_queue_rq`、`virtio_queue_rq`、
 
 ```
 sudo ./nvme_latency                        # 所有块设备，5s 一报
-sudo ./nvme_latency -d sda -d nvme0n1      # 多盘：多次 -d
+sudo ./nvme_latency -d sda -d nvme0n1      # ## 扩展诊断
+
+```sh
+sudo ./nvme_latency -d nvme1n1 -i 1 -x -n 10
+```
+
+- `Q2D` 在默认报表中就可用，按完成请求统计首次下发前的延迟。重排后的 `D2C` 从最后一次 D 起算，两者的时间范围不同。
+- `SUBMITTER` 按设备、读写、bio 提交时的 PID、进程名和 cgroup ID 聚合。按请求字节数排序，输出 IOPS、MiB/s 和 D2C 延迟。多 bio 请求和缺少提交记录的请求归为 `unknown`。后台写回归到实际提交线程。
+- `CGROUP` 对同一设备和方向汇总各提交者，按请求字节数排序。吞吐和 IOPS 使用实际采样间隔，可用 cgroup v2 的 `io.stat` 核对趋势。
+- `HWQ` 按硬件上下文输出下发次数、当前在途数、重排次数和完成延迟。内核有 `block_rq_tag_wait` 时区分驱动与调度器 tag 等待事件，缺少探针时显示 `tag_wait=N/A`。等待事件按队列所属磁盘记录，分区筛选可能缺少这部分样本。
+- `FSYNC` 按文件系统设备号、inode、PID、cgroup 和同步类型统计 `vfs_fsync_range` 耗时、次数及返回错误，按累计耗时排序。`WRITEBACK (全机)` 同时显示脏页量、正在回写的页量以及观察到的后台写回事件和页数。每盘的 `FLUSH` 和 `FUA` 显示相应块请求的完成统计，可和这两行按周期对照。
+- `-n` 限制进程、cgroup 和同步排行行数。诊断 map 最多保存 4096 个键，超出后未能更新的次数在 `diag_dropped` 中显示。
+
+采集口径、示例和后续方向见 [磁盘 I/O 采集与排障手册](disk_diagnostics.html)。
+
+多盘：多次 -d
 sudo ./nvme_latency -d sda,nvme0n1,nvme1n1 # 或逗号分隔
 sudo ./nvme_latency -d sda -i 1            # 1s 间隔
 ```

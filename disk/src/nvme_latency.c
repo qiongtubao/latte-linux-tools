@@ -130,6 +130,39 @@ static void attach_vfs(struct nvme_latency_bpf *skel)
 #undef ATTACH_VFS
 }
 
+static __u32 fua_flag_mask(const struct btf *btf)
+{
+	int id = btf__find_by_name_kind(btf, "req_flag_bits", BTF_KIND_ENUM);
+	const struct btf_type *type;
+	const struct btf_enum *value;
+
+	if (id <= 0)
+		return 0;
+	type = btf__type_by_id(btf, id);
+	value = btf_enum(type);
+	for (int i = 0; i < btf_vlen(type); i++, value++)
+		if (!strcmp(btf__name_by_offset(btf, value->name_off), "__REQ_FUA") &&
+		    value->val >= 0 && value->val < 32)
+			return 1U << value->val;
+	return 0;
+}
+
+static bool attach_sync_probes(struct nvme_latency_bpf *skel)
+{
+	int err = attach_prog(skel->progs.krp_vfs_fsync_range,
+			      &skel->links.krp_vfs_fsync_range);
+
+	if (!err)
+		err = attach_prog(skel->progs.kp_vfs_fsync_range,
+				  &skel->links.kp_vfs_fsync_range);
+	if (!err)
+		return true;
+	bpf_link__destroy(skel->links.krp_vfs_fsync_range);
+	skel->links.krp_vfs_fsync_range = NULL;
+	fprintf(stderr, "同步调用统计不可用: %s\n", strerror(-err));
+	return false;
+}
+
 static const char *attach_insert(struct nvme_latency_bpf *skel, int arg)
 {
 	int err;
@@ -159,11 +192,11 @@ static const char *attach_insert(struct nvme_latency_bpf *skel, int arg)
 static volatile sig_atomic_t exiting;
 
 static const char *stage_names[N_STAGES] = {
-	"V2Q", "Q2I", "A2I", "I2D", "D2S", "S2C", "D2C", "Q2C", "V2C",
+	"V2Q", "Q2I", "A2I", "Q2D", "I2D", "D2S", "S2C", "D2C", "Q2C", "V2C",
 };
 static const char *stage_desc[N_STAGES] = {
 	"FS处理(V->Q)", "块层到插入(Q->I)", "remap到插入(A->I)",
-	"调度到下发(I->D)", "块层到驱动(D->S)", "驱动入口到完成(S->C)",
+	"提交到首次下发(Q->D)", "调度到下发(I->D)", "块层到驱动(D->S)", "驱动入口到完成(S->C)",
 	"下发到完成(D->C)", "块层总延迟(Q->C)", "VFS总延迟(V->C)",
 };
 static const char *rw_names[N_RW] = { "READ ", "WRITE", "OTHER" };
@@ -288,7 +321,8 @@ static const struct argp_option opts[] = {
 	{ "mode", 'm', "hist|max|top", 0,
 	  "hist=默认直方图；max=任一阶段打破纪录打印完整阶段耗时；"
 	  "top=上报总延迟超过阈值者", 0 },
-	{ "topn", 'n', "N", 0, "top 模式保留条数（默认 10）", 0 },
+	{ "topn", 'n', "N", 0, "top 模式和诊断排行保留条数（默认 10）", 0 },
+	{ "extended", 'x', 0, 0, "显示提交者、硬件队列、同步和写回诊断", 0 },
 	{},
 };
 
@@ -298,6 +332,7 @@ struct env {
 	int interval;
 	int mode; /* 0=hist 1=max 2=top */
 	int topn;
+	bool extended;
 } env = { .interval = 5, .topn = 10 };
 
 static error_t parse_arg(int key, char *arg, struct argp_state *state)
@@ -330,6 +365,9 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 		else
 			argp_usage(state);
 		break;
+	case 'x':
+		env.extended = true;
+		break;
 	case 'n':
 		env.topn = atoi(arg);
 		if (env.topn <= 0)
@@ -349,12 +387,6 @@ static const struct argp argp = {
 
 /* 信号处理：置退出标志，主循环 sleep 返回后收尾 */
 static void handle_sig(int sig) { exiting = 1; }
-/* 明细输出的阶段缩写（顺序与 enum STAGE_* 一致） */
-static const char *stage_keys[N_STAGES] = { "V2Q", "Q2I", "A2I", "I2D",
-					    "D2S", "S2C", "D2C", "Q2C",
-					    "V2C" };
-
-
 /* dev 名缓存，避免每事件扫 sysfs */
 static struct {
 	__u32 dev;
@@ -408,7 +440,7 @@ static void print_evt(const struct slow_evt *e)
 	for (int i = 0; i < N_STAGES; i++) {
 		if (!e->d[i] || (size_t)n >= sizeof(s) - 8)
 			continue;
-		n += snprintf(s + n, sizeof(s) - n, " %s=%s", stage_keys[i],
+		n += snprintf(s + n, sizeof(s) - n, " %s=%s", stage_names[i],
 			      fmt_ns(e->d[i], buf[1], sizeof(buf[1])));
 		if (n < 0)
 			break;
@@ -646,6 +678,324 @@ static void print_vfs_read_report(struct bpf_map *map, struct vfs_read_counts *p
 	       delta.count[VFS_READ_NO_DATA], delta.count[VFS_READ_UNPAIRED]);
 }
 
+struct disk_detail_row {
+	struct disk_detail_key key;
+	struct disk_detail_stat stat;
+};
+
+struct disk_detail_view {
+	const struct disk_detail_row *now;
+	const struct disk_detail_row *prev;
+	__u64 rank;
+};
+
+struct disk_cgroup_row {
+	__u64 cgroup;
+	__u64 count;
+	__u64 bytes;
+	__u32 dev;
+	__u32 rw;
+};
+
+struct disk_report {
+	struct disk_detail_row *rows;
+	struct disk_detail_row *prev;
+	struct disk_detail_view *view;
+	struct disk_cgroup_row *groups;
+	struct disk_detail_health health;
+	int n_groups;
+	double seconds;
+	int n_rows;
+	int n_prev;
+	bool fresh;
+};
+
+static int compare_detail_keys(const void *a, const void *b)
+{
+	const struct disk_detail_row *x = a, *y = b;
+
+	return memcmp(&x->key, &y->key, sizeof(x->key));
+}
+
+static int compare_detail_views(const void *a, const void *b)
+{
+	const struct disk_detail_view *x = a, *y = b;
+	const struct disk_detail_key *kx = &x->now->key, *ky = &y->now->key;
+
+	if (kx->kind != ky->kind)
+		return kx->kind < ky->kind ? -1 : 1;
+	if (kx->kind == DISK_FSYNC && x->rank != y->rank)
+		return x->rank > y->rank ? -1 : 1;
+	if (kx->dev != ky->dev)
+		return kx->dev < ky->dev ? -1 : 1;
+	if (kx->hwq != ky->hwq)
+		return kx->hwq < ky->hwq ? -1 : 1;
+	if (x->rank != y->rank)
+		return x->rank > y->rank ? -1 : 1;
+	return compare_detail_keys(x->now, y->now);
+}
+
+static __u64 counter_delta(__u64 current, __u64 previous)
+{
+	return current >= previous ? current - previous : 0;
+}
+
+static int compare_cgroup_keys(const void *a, const void *b)
+{
+	const struct disk_cgroup_row *x = a, *y = b;
+
+	if (x->dev != y->dev)
+		return x->dev < y->dev ? -1 : 1;
+	if (x->cgroup != y->cgroup)
+		return x->cgroup < y->cgroup ? -1 : 1;
+	if (x->rw != y->rw)
+		return x->rw < y->rw ? -1 : 1;
+	return 0;
+}
+
+static int compare_cgroup_bytes(const void *a, const void *b)
+{
+	const struct disk_cgroup_row *x = a, *y = b;
+
+	if (x->dev == y->dev && x->bytes != y->bytes)
+		return x->bytes > y->bytes ? -1 : 1;
+	return compare_cgroup_keys(a, b);
+}
+
+static void group_disk_details(struct disk_report *report)
+{
+	int n = 0, merged = 0;
+
+	for (int i = 0; i < report->n_rows; i++) {
+		const struct disk_detail_view *view = &report->view[i];
+		const struct disk_detail_key *key = &view->now->key;
+		__u64 count;
+
+		if (key->kind != DISK_ORIGIN)
+			continue;
+		count = counter_delta(view->now->stat.count, view->prev ? view->prev->stat.count : 0);
+		if (!count)
+			continue;
+		report->groups[n++] = (struct disk_cgroup_row){
+			.cgroup = key->actor.cgroup, .count = count, .bytes = view->rank,
+			.dev = key->dev, .rw = key->rw,
+		};
+	}
+	qsort(report->groups, n, sizeof(*report->groups), compare_cgroup_keys);
+	for (int i = 0; i < n; i++) {
+		struct disk_cgroup_row *row = &report->groups[i];
+
+		if (merged && !compare_cgroup_keys(&report->groups[merged - 1], row)) {
+			report->groups[merged - 1].count += row->count;
+			report->groups[merged - 1].bytes += row->bytes;
+		} else {
+			report->groups[merged++] = *row;
+		}
+	}
+	report->n_groups = merged;
+	qsort(report->groups, merged, sizeof(*report->groups), compare_cgroup_bytes);
+}
+
+static bool snapshot_disk_details(struct bpf_map *map, struct disk_report *report)
+{
+	struct disk_detail_key key, next;
+	int err = bpf_map__get_next_key(map, NULL, &next, sizeof(next));
+
+	report->n_rows = 0;
+	for (int i = 0; !err && i < MAX_DISK_DETAILS; i++) {
+		struct disk_detail_row *row = &report->rows[report->n_rows];
+
+		row->key = next;
+		if (!bpf_map__lookup_elem(map, &next, sizeof(next),
+					  &row->stat, sizeof(row->stat), 0))
+			report->n_rows++;
+		key = next;
+		err = bpf_map__get_next_key(map, &key, &next, sizeof(next));
+	}
+	if (err && err != -ENOENT && !(err == -1 && errno == ENOENT))
+		return false;
+	qsort(report->rows, report->n_rows, sizeof(*report->rows), compare_detail_keys);
+	for (int i = 0; i < report->n_rows; i++) {
+		struct disk_detail_view *view = &report->view[i];
+
+		view->now = &report->rows[i];
+		view->prev = bsearch(view->now, report->prev, report->n_prev,
+				     sizeof(*report->prev), compare_detail_keys);
+		if (view->now->key.kind == DISK_FSYNC)
+			view->rank = counter_delta(view->now->stat.ns, view->prev ? view->prev->stat.ns : 0);
+		else
+			view->rank = counter_delta(view->now->stat.bytes, view->prev ? view->prev->stat.bytes : 0);
+	}
+	group_disk_details(report);
+	qsort(report->view, report->n_rows, sizeof(*report->view), compare_detail_views);
+	return true;
+}
+
+static void print_actor(const struct disk_actor *actor)
+{
+	char comm[DISK_COMM_LEN + 1];
+
+	if (!actor->comm[0]) {
+		printf("origin=unknown");
+		return;
+	}
+	for (int i = 0; i < DISK_COMM_LEN; i++) {
+		unsigned char c = actor->comm[i];
+
+		comm[i] = c && (c < 32 || c == 127) ? '?' : c;
+	}
+	comm[DISK_COMM_LEN] = '\0';
+	printf("pid=%u comm=%s cgroup=%llu", actor->pid, comm, actor->cgroup);
+}
+
+static void print_disk_latency(const struct disk_detail_stat *now,
+			       const struct disk_detail_stat *prev, __u64 count)
+{
+	unsigned long long buckets[N_BUCKETS];
+	__u64 ns = counter_delta(now->ns, prev->ns);
+	__u64 errors = counter_delta(now->errors, prev->errors);
+
+	diff_bucket(buckets, now->bucket, prev->bucket);
+	printf("  COUNT=%llu AVG=%.1fus P99=%.1fus ERR=%llu",
+	       count, (double)ns / count / 1000.0, percentile(buckets, count * 0.99), errors);
+}
+
+static void print_io_rate(__u64 count, __u64 bytes, double seconds)
+{
+	printf("  BYTES=%llu", bytes);
+	if (seconds > 0)
+		printf(" IOPS=%.1f MiB/s=%.2f", count / seconds, bytes / (1048576.0 * seconds));
+}
+
+static void print_disk_cgroups(const struct disk_report *report, __u32 dev)
+{
+	int shown = 0;
+
+	for (int i = 0; i < report->n_groups && shown < env.topn; i++) {
+		const struct disk_cgroup_row *row = &report->groups[i];
+
+		if (row->dev != dev)
+			continue;
+		shown++;
+		printf("CGROUP %c  cgroup=", row->rw ? 'W' : 'R');
+		if (row->cgroup)
+			printf("%llu", row->cgroup);
+		else
+			printf("unknown");
+		print_io_rate(row->count, row->bytes, report->seconds);
+		printf(" COUNT=%llu\n", row->count);
+	}
+}
+
+static void print_disk_details(const struct disk_report *report, __u32 dev,
+			       bool sync_only, bool have_tag_wait)
+{
+	static const struct disk_detail_stat zero = {};
+	int origins = 0, syncs = 0;
+
+	if (!report->fresh)
+		return;
+	for (int i = 0; i < report->n_rows; i++) {
+		const struct disk_detail_view *view = &report->view[i];
+		const struct disk_detail_key *key = &view->now->key;
+		const struct disk_detail_stat *now = &view->now->stat;
+		const struct disk_detail_stat *prev = view->prev ? &view->prev->stat : &zero;
+		__u64 count = counter_delta(now->count, prev->count);
+		__u64 bytes = counter_delta(now->bytes, prev->bytes);
+
+		if (sync_only) {
+			if (key->kind != DISK_FSYNC || !count || syncs >= env.topn)
+				continue;
+			syncs++;
+			printf("FSYNC (%s)  fs=%u:%u inode=%llu  ",
+			       key->rw ? "data" : "full", key->dev >> 20,
+			       key->dev & 0xfffff, key->inode);
+			print_actor(&key->actor);
+		} else if (key->dev != dev || key->kind == DISK_FSYNC) {
+			continue;
+		} else if (key->kind == DISK_HWQ) {
+			__u64 dispatch = counter_delta(now->dispatches, prev->dispatches);
+			__u64 inflight = counter_delta(now->dispatches, now->retired);
+			__u64 retired = counter_delta(now->retired, prev->retired);
+			__u64 driver = counter_delta(now->driver_wait, prev->driver_wait);
+			__u64 sched = counter_delta(now->sched_wait, prev->sched_wait);
+
+			if (!dispatch && !inflight && !retired && !driver && !sched && !count)
+				continue;
+			printf("HWQ %u  dispatch=%llu inflight=%llu requeue=%llu",
+			       key->hwq, dispatch, inflight,
+			       counter_delta(now->requeues, prev->requeues));
+			if (have_tag_wait)
+				printf("  tag_wait_driver=%llu tag_wait_sched=%llu", driver, sched);
+			else
+				printf("  tag_wait=N/A");
+		} else if (key->kind == DISK_ORIGIN) {
+			if (!count || origins >= env.topn)
+				continue;
+			origins++;
+			printf("SUBMITTER %c  ", key->rw ? 'W' : 'R');
+			print_actor(&key->actor);
+			print_io_rate(count, bytes, report->seconds);
+		} else {
+			if (!count)
+				continue;
+			printf("%s", key->kind == DISK_FLUSH ? "FLUSH" : "FUA");
+		}
+		if (count)
+			print_disk_latency(now, prev, count);
+		printf("\n");
+	}
+}
+
+static void print_writeback(struct nvme_latency_bpf *skel, struct disk_report *report)
+{
+	struct disk_detail_health cur;
+	__u32 zero = 0;
+	char line[256];
+	long long dirty = -1, writeback = -1;
+	FILE *meminfo = fopen("/proc/meminfo", "r");
+
+	if (meminfo) {
+		while (fgets(line, sizeof(line), meminfo)) {
+			if (sscanf(line, "Dirty: %lld", &dirty) == 1)
+				continue;
+			sscanf(line, "Writeback: %lld", &writeback);
+		}
+		fclose(meminfo);
+	}
+	printf("WRITEBACK (全机)");
+	if (dirty >= 0)
+		printf("  Dirty_KiB=%lld", dirty);
+	if (writeback >= 0)
+		printf("  Writeback_KiB=%lld", writeback);
+	if (!bpf_map__lookup_elem(skel->maps.disk_health, &zero, sizeof(zero),
+				 &cur, sizeof(cur), 0)) {
+		if (skel->links.raw_writeback_start)
+			printf("  STARTS=%llu", counter_delta(cur.writeback_starts, report->health.writeback_starts));
+		else
+			printf("  STARTS=N/A");
+		if (skel->links.raw_writeback_pages_written)
+			printf("  PAGES=%llu", counter_delta(cur.writeback_pages, report->health.writeback_pages));
+		else
+			printf("  PAGES=N/A");
+		printf("  diag_dropped=%llu", counter_delta(cur.dropped, report->health.dropped));
+		report->health = cur;
+	}
+	printf("\n");
+}
+
+static void finish_disk_report(struct disk_report *report)
+{
+	struct disk_detail_row *tmp;
+
+	if (!report->fresh)
+		return;
+	tmp = report->prev;
+	report->prev = report->rows;
+	report->rows = tmp;
+	report->n_prev = report->n_rows;
+}
+
 /* 主流程：解析参数 -> 打开/加载/attach 骨架 -> 主循环（周期直方图 +
  * 明细事件上报），Ctrl-C 退出后释放资源 */
 int main(int argc, char **argv)
@@ -659,7 +1009,10 @@ int main(int argc, char **argv)
 	__u32 dev_ids[MAX_DEVS];
 	int n_seen = 0;
 	int err;
-	bool have_remap = false, have_waiting;
+	bool have_remap = false, have_waiting, have_tag_wait = false;
+	bool have_sync = false;
+	struct disk_report disk_report = {};
+	struct timespec detail_time = {};
 	struct btf *btf;
 	int insert_arg = -1, requeue_arg = -1, queue_arg = -1, split_arg = -1;
 	const char *insert_probe, *complete_probe = "block_rq_complete";
@@ -702,6 +1055,18 @@ int main(int argc, char **argv)
 	}
 	skel->rodata->filter_all = n_targets == 0;
 	skel->rodata->direct_open_flag = O_DIRECT;
+	skel->rodata->extended = env.extended;
+	if (env.extended) {
+		disk_report.rows = calloc(MAX_DISK_DETAILS, sizeof(*disk_report.rows));
+		disk_report.prev = calloc(MAX_DISK_DETAILS, sizeof(*disk_report.prev));
+		disk_report.view = calloc(MAX_DISK_DETAILS, sizeof(*disk_report.view));
+		disk_report.groups = calloc(MAX_DISK_DETAILS, sizeof(*disk_report.groups));
+		if (!disk_report.rows || !disk_report.prev || !disk_report.view ||
+		    !disk_report.groups) {
+			fprintf(stderr, "无法分配磁盘诊断缓冲区\n");
+			goto fail;
+		}
+	}
 	if (n_targets)
 		printf("只统计 %d 个设备\n", n_targets);
 #ifdef HAVE_BTF__LOAD_VMLINUX_BTF
@@ -717,6 +1082,11 @@ int main(int argc, char **argv)
 		have_remap = (LIBBPF_MAJOR_VERSION > 0 || LIBBPF_MINOR_VERSION >= 7) &&
 			     btf__find_by_name_kind(btf, "btf_trace_block_bio_remap",
 						    BTF_KIND_TYPEDEF) > 0;
+		if (env.extended) {
+			have_tag_wait = btf__find_by_name_kind(btf, "btf_trace_block_rq_tag_wait",
+							       BTF_KIND_TYPEDEF) > 0;
+			skel->rodata->fua_mask = fua_flag_mask(btf);
+		}
 		btf__free(btf);
 	}
 	if (!have_remap)
@@ -736,6 +1106,11 @@ int main(int argc, char **argv)
 				  queue_arg == 1);
 	bpf_program__set_autoload(skel->progs.raw_block_split, split_arg == 0);
 	bpf_program__set_autoload(skel->progs.raw_block_split_legacy, split_arg == 1);
+	bpf_program__set_autoload(skel->progs.kp_vfs_fsync_range, env.extended);
+	bpf_program__set_autoload(skel->progs.krp_vfs_fsync_range, env.extended);
+	bpf_program__set_autoload(skel->progs.raw_writeback_start, env.extended);
+	bpf_program__set_autoload(skel->progs.raw_writeback_pages_written, env.extended);
+	bpf_program__set_autoload(skel->progs.raw_block_rq_tag_wait, have_tag_wait);
 	err = nvme_latency_bpf__load(skel);
 	if (err) {
 		fprintf(stderr, "load: %s\n", strerror(-err));
@@ -795,6 +1170,8 @@ int main(int argc, char **argv)
 
 		if (!bpf_program__autoload(p) ||
 		    !strncmp(name, "kp_v_", 5) || !strncmp(name, "krp_v_", 6) ||
+		    p == skel->progs.kp_vfs_fsync_range ||
+		    p == skel->progs.krp_vfs_fsync_range ||
 		    p == skel->progs.raw_block_bio_queue ||
 		    p == skel->progs.raw_block_bio_queue_legacy ||
 		    p == skel->progs.kp_submit_bio_noacct ||
@@ -810,6 +1187,9 @@ int main(int argc, char **argv)
 		if (p == skel->progs.tp_block_bio_remap ||
 		    p == skel->progs.kp_blk_mq_free_request ||
 		    p == skel->progs.kp_bio_uninit ||
+		    p == skel->progs.raw_writeback_start ||
+		    p == skel->progs.raw_writeback_pages_written ||
+		    p == skel->progs.raw_block_rq_tag_wait ||
 		    p == skel->progs.raw_vfs_sys_exit ||
 		    p == skel->progs.raw_vfs_task_exit ||
 		    p == skel->progs.raw_block_split ||
@@ -832,6 +1212,12 @@ int main(int argc, char **argv)
 	if (!have_waiting)
 		fprintf(stderr, "等待队列统计不可用，需要 I 阶段和 blk_mq_free_request 探针\n");
 	attach_vfs(skel);
+	if (env.extended) {
+		have_sync = attach_sync_probes(skel);
+		have_tag_wait = skel->links.raw_block_rq_tag_wait != NULL;
+		if (!skel->rodata->fua_mask)
+			fprintf(stderr, "FUA 统计不可用，内核 BTF 缺少 __REQ_FUA\n");
+	}
 	if (skel->links.krp_v_vfs_read || skel->links.krp_v_vfs_readv ||
 	    skel->links.krp_v_vfs_iocb_iter_read) {
 		n_cpus = libbpf_num_possible_cpus();
@@ -863,6 +1249,8 @@ int main(int argc, char **argv)
 		goto fail;
 	}
 
+	if (env.extended)
+		clock_gettime(CLOCK_MONOTONIC, &detail_time);
 	while (!exiting) {
 		__u32 key = 0, next;
 		int have;
@@ -871,6 +1259,26 @@ int main(int argc, char **argv)
 		ring_buffer__poll(rb, 0);
 		printf("\n[%lu]\n", (unsigned long)time(NULL));
 		print_vfs_read_report(skel->maps.vfs_reads, vfs_per_cpu, n_cpus, &vfs_prev);
+		if (env.extended) {
+			struct timespec now = {};
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			disk_report.fresh = snapshot_disk_details(skel->maps.disk_details, &disk_report);
+			disk_report.seconds = 0;
+			if (disk_report.fresh && (now.tv_sec || now.tv_nsec)) {
+				if (detail_time.tv_sec || detail_time.tv_nsec)
+					disk_report.seconds = now.tv_sec - detail_time.tv_sec +
+							      (now.tv_nsec - detail_time.tv_nsec) / 1e9;
+				detail_time = now;
+			}
+			if (!disk_report.fresh)
+				printf("DISK_DETAILS  N/A\n");
+			print_writeback(skel, &disk_report);
+			if (have_sync)
+				print_disk_details(&disk_report, 0, true, have_tag_wait);
+			else
+				printf("FSYNC  N/A\n");
+		}
 		have = bpf_map__get_next_key(skel->maps.queues, NULL, &next,
 					     sizeof(next));
 		for (int i = 0; !have && i < MAX_DEVS; i++) {
@@ -893,12 +1301,17 @@ int main(int argc, char **argv)
 			print_queue_count("inflight", counts.inflight, true);
 			printf("\n");
 			print_queue_limits(dev);
+			if (env.extended && disk_report.fresh) {
+				print_disk_details(&disk_report, dev, false, have_tag_wait);
+				print_disk_cgroups(&disk_report, dev);
+			}
 			if (bpf_map__lookup_elem(skel->maps.hists, &dev, sizeof(dev),
 						 &cur, sizeof(cur), 0))
 				continue;
 			print_device_report(&prev[i], &cur);
 			prev[i] = cur;
 		}
+		finish_disk_report(&disk_report);
 		if (env.mode && !mode_armed) {
 			__u32 zero = 0, one = (__u32)env.mode;
 
@@ -934,12 +1347,20 @@ int main(int argc, char **argv)
 			print_topN(skel, &top_thresh);
 	}
 	ring_buffer__free(rb);
+	free(disk_report.rows);
+	free(disk_report.prev);
+	free(disk_report.view);
+	free(disk_report.groups);
 	free(vfs_per_cpu);
 	free(evbuf);
 	nvme_latency_bpf__destroy(skel);
 	return 0;
 
 fail:
+	free(disk_report.rows);
+	free(disk_report.prev);
+	free(disk_report.view);
+	free(disk_report.groups);
 	free(vfs_per_cpu);
 	nvme_latency_bpf__destroy(skel);
 	return 1;

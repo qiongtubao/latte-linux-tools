@@ -3,7 +3,10 @@
 #ifndef NVME_LATENCY_H
 #define NVME_LATENCY_H
 
-#define N_STAGES 9
+#define N_STAGES 10
+#define MAX_DISK_DETAILS 4096
+#define DISK_COMM_LEN 16
+#define DISK_HCTX_UNKNOWN ((__u32)-1)
 #define MAX_DEVS 64
 #define MAX_TRACKED_REQUESTS 65536
 #define N_BUCKETS 64 /* log2(ns)，桶 [2^b, 2^(b+1)) */
@@ -15,6 +18,7 @@ enum {
 	STAGE_V2Q = 0, /* VFS 提交 -> Q（FS 处理耗时） */
 	STAGE_Q2I, /* Q -> I */
 	STAGE_A2I, /* A(remap) -> I（仅发生 remap 时有效） */
+	STAGE_Q2D, /* Q -> 首次 D */
 	STAGE_I2D, /* I -> D */
 	STAGE_D2S, /* D -> S */
 	STAGE_S2C, /* S -> C */
@@ -40,6 +44,49 @@ struct vfs_read_counts {
 struct queue_counts {
 	__s64 waiting[N_RW];
 	__s64 inflight[N_RW];
+};
+
+enum disk_detail_kind {
+	DISK_ORIGIN,
+	DISK_HWQ,
+	DISK_FSYNC,
+	DISK_FLUSH,
+	DISK_FUA,
+};
+
+struct disk_actor {
+	__u64 cgroup;
+	__u32 pid;
+	char comm[DISK_COMM_LEN];
+	__u32 _pad;
+};
+
+struct disk_detail_key {
+	struct disk_actor actor;
+	__u64 inode;
+	__u32 dev;
+	__u32 hwq;
+	__u32 kind;
+	__u32 rw;
+};
+
+struct disk_detail_stat {
+	__u64 count;
+	__u64 bytes;
+	__u64 ns;
+	__u64 errors;
+	__u64 dispatches;
+	__u64 retired;
+	__u64 requeues;
+	__u64 driver_wait;
+	__u64 sched_wait;
+	__u64 bucket[N_BUCKETS];
+};
+
+struct disk_detail_health {
+	__u64 dropped;
+	__u64 writeback_starts;
+	__u64 writeback_pages;
 };
 
 struct hists {

@@ -34,7 +34,7 @@ LDADD = $(LIBBPF_LIBS)
 
 # ---------- BPF 侧(生成物隔离在 build/, 不入 dist) ----------
 BPF_SRC = src/nvme_latency.bpf.c
-EXTRA_DIST = $(BPF_SRC) src/vmlinux.fallback.h autogen.sh README.md
+EXTRA_DIST = $(BPF_SRC) src/vmlinux.fallback.h autogen.sh README.md disk_diagnostics.html
 
 BUILD = build
 

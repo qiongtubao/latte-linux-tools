@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux 磁盘 I/O 采集与排障手册</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #172a37; --muted: #435762; --line: #cddbe0; --paper: #f3f7f8;
+  --surface: #fff; --accent: #006761; --tint: #e6f4f0; --hero: #132d39;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.7 system-ui, sans-serif; }
+.wrap { width: min(1120px, 100%); margin: auto; padding-inline: clamp(18px, 4vw, 48px); }
+header { background: var(--hero); color: #f0fbfc; }
+header .wrap { padding-block: clamp(32px, 6vw, 72px) 28px; }
+h1, h2, h3 { line-height: 1.3; }
+h1 { margin: 0 0 14px; font-size: clamp(2rem, 5vw, 3.5rem); letter-spacing: -.025em; }
+header p { max-width: 46rem; margin-block: 0 24px; color: #d3e6e9; }
+nav { display: flex; flex-wrap: wrap; gap: 8px 18px; border-top: 1px solid #45606a; padding-top: 16px; }
+a { color: var(--accent); text-underline-offset: .2em; }
+nav a { color: #a7eee0; }
+a:focus-visible, [tabindex]:focus-visible { outline: 3px solid #168574; outline-offset: 3px; }
+main { padding-block: 34px 52px; }
+section + section { margin-top: 42px; }
+h2 { margin: 0 0 12px; font-size: clamp(1.45rem, 3vw, 2rem); }
+h3 { margin: 0 0 8px; font-size: 1.15rem; }
+p { margin: 0 0 12px; }
+li + li { margin-top: 5px; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .9em; }
+:not(pre) > code { color: #174f55; }
+pre { margin: 12px 0; padding: 14px 18px; overflow: auto; border-radius: 9px; color: #ecf7f8; background: var(--hero); }
+figure { margin: 16px 0; }
+figcaption, .sources, footer { font-size: .93rem; color: var(--muted); }
+.flow { list-style: none; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 21px; padding: 0; margin: 0 0 10px; }
+.flow li { position: relative; margin: 0; padding: 10px 12px; background: var(--tint); border: 1px solid #bcd9d3; border-radius: 8px; }
+.flow strong { display: block; color: var(--accent); font-size: 1.25rem; }
+.flow li:not(:last-child)::after { content: "→"; position: absolute; right: -18px; top: 24%; color: var(--accent); }
+.table { margin-block: 12px; overflow-x: auto; border: 1px solid var(--line); border-radius: 9px; }
+table { width: 100%; border-collapse: collapse; background: var(--surface); }
+th, td { padding: .65rem .82rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+thead th { background: #eaf1f3; }
+tbody tr:last-child > * { border-bottom: 0; }
+tbody th { white-space: nowrap; }
+td code { overflow-wrap: anywhere; }
+.note { margin: 12px 0; padding: 12px 15px; border-inline-start: 4px solid var(--accent); background: var(--tint); }
+.note p:last-child { margin-bottom: 0; }
+.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-block: 12px; }
+.card { padding: 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.card p:last-child { margin-bottom: 0; }
+footer { margin-top: 38px; padding-top: 14px; border-top: 1px solid var(--line); }
+@media (max-width: 660px) {
+  .flow { grid-template-columns: 1fr; gap: 18px; }
+  .flow li { display: flex; align-items: baseline; gap: 10px; }
+  .flow li:not(:last-child)::after { content: "↓"; top: auto; bottom: -19px; right: auto; left: 15px; }
+  .cards { grid-template-columns: 1fr; }
+  th, td { padding: .5rem .65rem; }
+}
+@media print {
+  body, header, pre { background: #fff; color: #122835; }
+  header p, nav a { color: #174f55; }
+  .card, tr { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Linux 磁盘 I/O 采集与排障手册</h1>
+    <p>从读调用、bio、块请求到驱动完成，说明 <code style="color:inherit">nvme_latency</code> 的采集口径，并给出进程归因、队列拥堵和落盘延迟的扩展设计。</p>
+    <nav aria-label="目录">
+      <a href="#pipeline">采集路径</a>
+      <a href="#reports">报表口径</a>
+      <a href="#usage">运行与读数</a>
+      <a href="#extensions">扩展方向</a>
+      <a href="#validation">验证方法</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+<section id="pipeline">
+  <h2>采集路径</h2>
+  <p>用户态通过 libbpf CO-RE 加载 eBPF 程序。探针用单调时钟记纳秒时间戳，按任务、bio 指针和 request 指针依次关联。最终完成时才把有效的延迟样本计入设备直方图。设备以 <code>major:minor</code> 标识，报告按 READ、WRITE、OTHER 分开。</p>
+  <figure>
+    <ol class="flow" aria-label="块请求生命周期">
+      <li><strong>V</strong> VFS 读写入口</li>
+      <li><strong>Q</strong> bio 进入块层</li>
+      <li><strong>I</strong> 请求插入，可跳过</li>
+      <li><strong>D</strong> 块层开始请求</li>
+      <li><strong>C</strong> 块层最终完成</li>
+    </ol>
+    <figcaption>A 表示可选的 bio 重映射。S 表示驱动 <code>*_queue_rq</code> 入口，其位置随驱动实现而变，可能早于 D。重排会让请求再次进入等待状态。</figcaption>
+  </figure>
+  <div class="table" tabindex="0" role="region" aria-label="探针与阶段表">
+    <table>
+      <thead><tr><th scope="col">点</th><th scope="col">采集点</th><th scope="col">配对及降级</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">V</th><td><code>vfs_read/write</code>、<code>vfs_readv/writev</code>、<code>vfs_iocb_iter_read/write</code> 入口和返回</td><td>每次入口刷新任务状态。函数返回、系统调用退出和任务退出清理状态。Q 只继承同一任务、同一方向的 V。</td></tr>
+        <tr><th scope="row">Q</th><td><code>block_bio_queue</code>，回退到 <code>submit_bio_noacct</code></td><td>按 bio 对象关联，<code>block_split</code> 将原时间戳传给拆出的 bio。跨任务提交或其他克隆路径可能缺少 V 或 Q。</td></tr>
+        <tr><th scope="row">A</th><td><code>block_bio_remap</code></td><td>记录分区、设备映射等路径触发的 remap。内核或 libbpf 不支持时可跳过。</td></tr>
+        <tr><th scope="row">I</th><td><code>block_rq_insert</code>，回退到 <code>blk_mq_insert_request</code></td><td>I 或 D 尝试用 request 的首个 bio 取回 Q/A。直发请求可能绕过 I。两种探针均不可用时，插入相关延迟无样本。</td></tr>
+        <tr><th scope="row">D</th><td><code>blk_mq_start_request</code></td><td>记录当前下发时间，并登记在途状态。重新排队会清空这一轮 D/S 时间戳，下一次下发重新记录。</td></tr>
+        <tr><th scope="row">S</th><td><code>nvme_queue_rq</code>、<code>scsi_queue_rq</code>、<code>virtio_queue_rq</code>、<code>loop_queue_rq</code></td><td>可选的驱动入口。驱动可能在入口内部调用 D，批量下发也可能绕过这些探针。</td></tr>
+        <tr><th scope="row">C</th><td><code>block_rq_complete</code>，回退到 <code>blk_mq_end_request</code></td><td>优先路径覆盖单个和批量完成，按完成字节数过滤部分完成。回退只覆盖单个完成。完成或释放清理 request 状态。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="sources"><a href="src/nvme_latency.bpf.c">内核侧探针</a> · <a href="src/nvme_latency.c">挂载与兼容逻辑</a> · <a href="https://docs.kernel.org/core-api/tracepoint.html#block-io">Linux 块 I/O tracepoint</a> · <a href="https://docs.kernel.org/block/blk-mq.html">Linux blk-mq</a></p>
+</section>
+<section id="reports">
+  <h2>报表口径</h2>
+  <h3>阶段延迟</h3>
+  <p><code>V2Q</code> 是 VFS 入口到 bio 提交的时间。<code>Q2I</code> 和 <code>A2I</code> 分别从提交和 remap 起算到插入，<code>I2D</code> 反映插入后至下发的等待。<code>Q2D</code> 直接统计从 Q 到首次 D 的分布，覆盖有 Q 的直发路径。<code>D2S</code> 仅在 S 晚于 D 时有样本，<code>S2C</code> 包含驱动入口到块层完成的耗时。<code>D2C</code>、<code>Q2C</code>、<code>V2C</code> 分别从 D、Q、V 起算到 C，其中 V2C 的结束点仍是块请求完成。</p>
+  <p>用户态按周期读取累计计数、累计耗时和 64 个 log₂ 直方图桶，对上次快照取差。<code>COUNT</code> 是当前阶段的有效完成样本数，<code>AVG</code> 来自耗时和除以样本数，P50/P99 为桶内插值，<code>MAX上界</code> 为最高非空桶的上界。没有有效样本的阶段不会打印。每个阶段的样本集合可能不同，分位数应各自解释。</p>
+  <h3>排队、在途和容量</h3>
+  <div class="table" tabindex="0" role="region" aria-label="队列统计口径">
+    <table>
+      <thead><tr><th scope="col">字段</th><th scope="col">含义</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>waiting</code></th><td>当前已触发 I 或重排、尚未下发的请求，按 R/W/O 拆分。任务 plug 里的请求可能尚未触发 I。插入或释放探针缺失时显示 <code>N/A</code>。</td></tr>
+        <tr><th scope="row"><code>inflight</code></th><td>当前已到 D、尚未完成、重排或释放的请求。每个状态用 request 登记，只有成功删除登记的一方扣减。缺少重排探针时，计数保留到完成或释放。</td></tr>
+        <tr><th scope="row"><code>DEPTH</code></th><td>每次 D 采样该设备读写及其他请求的总在途数，按触发下发的方向归类。均值和分位数是下发事件采样分布。深度 1–32 精确分桶，更大深度的分位数显示桶下界。<code>MAX</code> 是启动以来该方向触发采样的峰值。</td></tr>
+        <tr><th scope="row"><code>QUEUE_LIMITS</code></th><td>sysfs 的配置读数。<code>nr_requests</code> 是块层请求分配配置，<code>hw_queues</code> 是可见硬件上下文的条数，<code>tags/hctx</code> 是每条的 tag 数或范围。tag 共享和保留会影响实际可用并发。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="sources"><a href="src/nvme_latency.h">共享数据结构</a> · <a href="https://docs.kernel.org/admin-guide/abi-stable.html#abi-sys-block-disk-queue-nr-requests">内核队列 sysfs ABI</a> · <a href="https://docs.kernel.org/admin-guide/iostats.html">Linux 设备统计口径</a></p>
+  <h3>VFS 读调用与缓存粗估</h3>
+  <p><code>VFS_READ (全机)</code> 按已观察到的 VFS 读函数返回计数。<code>-d</code> 只筛选块设备报表，读 bio 的全机归因先于设备过滤。<code>TOTAL</code> 包含成功、返回值小于等于零、其他文件类型和未配对等结果。</p>
+  <pre><code>BUFFERED_OK = WITH_BIO + NO_BIO
+NO_BIO%    = NO_BIO ÷ BUFFERED_OK × 100%</code></pre>
+  <p><code>BUFFERED_OK</code> 统计返回正字节、能配对入口且未以 <code>O_DIRECT</code> 打开的普通文件读。每次调用即使发出多个 bio 也只计一次。<code>DIRECT_OK</code>、<code>OTHER_FILE</code>、<code>RET_LE_ZERO</code>、<code>UNPAIRED</code> 单列。<code>NO_BIO%</code> 可作缓存命中粗估，预读、异步提交、伪文件和部分命中都会影响数值。完全命中缓存且未提交 bio 的读可进入调用报表，块请求报表没有对应样本。</p>
+  <p>缓冲写可能在应用返回后由写回线程提交，因此 WRITE 有 <code>Q2C</code> 而没有 <code>V2Q</code> 是正常情形。异步读也可能缺少同任务的 V。嵌套 VFS 调用取最近一次入口，内层返回后外层后续 bio 有可能失去 V。</p>
+  <p class="sources"><a href="src/nvme_latency.bpf.c">VFS 与 bio 关联实现</a> · <a href="https://docs.kernel.org/filesystems/iomap/operations.html">Linux 缓冲读写和直接 I/O</a></p>
+</section>
+<section id="usage">
+  <h2>运行与读数</h2>
+  <p>在源码目录首次生成 Autotools 构建文件后编译。构建用目标内核 BTF 生成 <code>vmlinux.h</code>，运行时由 libbpf 做 CO-RE 重定位。启动日志会显示实际挂载的 Q、C、I 以及跳过的可选探针。</p>
+  <pre><code>./autogen.sh &amp;&amp; ./configure &amp;&amp; make
+sudo ./nvme_latency -d nvme1n1 -i 1
+sudo ./nvme_latency -d nvme1n1 -i 1 -x -n 10</code></pre>
+  <div class="note">
+    <p><strong>读数示例。</strong> 一次 <code>nvme1n1</code> 报表中，读 <code>Q2C AVG=85.7 µs</code>、<code>D2C AVG=83.5 µs</code>，两行均有 534,179 个样本。若两个阶段来自同批请求，平均下发前耗时约 2.2 µs。应用延迟上升时，可看 <code>Q2D</code> 的分位数继续区分排队和完成延迟。</p>
+    <p>同一轮 <code>DEPTH P99=16</code> 和 <code>hw_queues=16</code> 分别是整盘在途请求数和硬件上下文条数。决定是否调整队列时，需要看各硬件上下文的负载，以及 tag 等待是否与业务尾延迟同时上升。全机的 <code>NO_BIO%=22.1%</code> 也有自己的调用样本范围。</p>
+  </div>
+  <p><code>hist</code> 默认周期输出。代码还提供 <code>-m max</code> 和 <code>-m top -n N</code>，设计上用 ring buffer 上报阶段破纪录或总延迟过阈值的请求，用户态再排序。明细包含设备、方向、LBA、长度和阶段耗时，总延迟取 V2C，缺 V 时取 Q2C。</p>
+  <p><strong>当前实现待修。</strong> <code>cfg</code> map 的 value 是 64 位，用户态用 32 位值开启模式且未检查更新返回值。首周期也未在内核端建立 <code>stage_max</code>，因此不能用目前的 <code>max</code> / <code>top</code> 输出验证首周期基线或每周期全量 Top N。</p>
+  <p class="sources"><a href="Makefile.am">构建规则</a> · <a href="src/nvme_latency.c">用户态聚合和明细模式</a> · <a href="src/nvme_latency.bpf.c">明细模式 map 与上报实现</a></p>
+</section>
+<section id="extensions">
+  <h2>扩展诊断与后续方向</h2>
+  <p><code>-x</code> 开启提交者与 cgroup 排行、硬件队列、同步和写回统计。内核版本及驱动决定部分探针的可用性。</p>
+  <div class="cards">
+    <article class="card">
+      <h3>哪个进程或容器在抢盘</h3>
+      <p><code>SUBMITTER</code> 在 Q 记录提交者身份，按设备、读写、PID 和 cgroup 聚合 IOPS、MiB/s、字节与完成延迟。<code>CGROUP</code> 在同一设备及方向合并各提交者。用 <code>io.stat</code> 核对设备 I/O 趋势，并用 <code>io.pressure</code> 查看工作负载实际停顿。</p>
+      <p>多 bio 请求和缺少 Q 归因的请求归为 <code>unknown</code>。后台写回按实际提交线程记账。<a href="https://docs.kernel.org/admin-guide/cgroup-v2.html#io">cgroup v2 I/O</a> · <a href="https://docs.kernel.org/accounting/psi.html">PSI</a></p>
+    </article>
+    <article class="card">
+      <h3>高峰卡在队列、tag 还是设备</h3>
+      <p>默认报表的 <code>Q2D</code> 从 Q 到首次下发。<code>HWQ</code> 按 <code>rq-&gt;mq_hctx</code> 的队列号汇总下发次数、在途数、重排和尾延迟。支持时采集 <code>block_rq_tag_wait</code>，区分等待调度器 tag 还是驱动 tag。探针缺失时显示 <code>N/A</code>。</p>
+      <p>后续可以对队列深度按时间积分，补充时间加权的平均深度。用每队列负载和 tag 等待判断是否只有少数硬件队列拥堵。<a href="https://docs.kernel.org/core-api/tracepoint.html#block-io">块层等待与重排事件</a> · <a href="https://docs.kernel.org/block/blk-mq.html">blk-mq 队列字段</a></p>
+    </article>
+    <article class="card">
+      <h3>普通写快，数据库提交慢</h3>
+      <p><code>FSYNC</code> 配对 <code>vfs_fsync_range</code> 入口和返回，按进程、文件系统设备和 inode 输出次数、P99 和错误。<code>WRITEBACK</code> 报告全机脏页和后台写回，<code>FLUSH</code>、<code>FUA</code> 则按设备报告。对照同一时间窗定位同步等待与设备刷新长尾。</p>
+      <p>后续可在有明确关联字段的文件系统上增加 journal 与写回归因。<a href="https://docs.kernel.org/filesystems/vfs.html">VFS 写回与同步</a> · <a href="https://github.com/torvalds/linux/blob/v6.12/include/trace/events/writeback.h">写回事件源码</a></p>
+    </article>
+    <article class="card">
+      <h3>后续可做的吞吐与故障分析</h3>
+      <p>增加设备级 IOPS、MiB/s、请求大小分布和合并/拆分次数，区分小 I/O 增多与单次 I/O 变慢。把 READ、WRITE、FLUSH、DISCARD 分组，并按设备、操作和块层状态汇总错误与重排。</p>
+      <p>周期指标用设备 <code>stat</code> 对照。对慢请求或错误请求保留有界明细，记录请求大小、扇区和事件丢失数。部分完成的错误事件和最终失败的请求数分别统计。<a href="https://docs.kernel.org/admin-guide/iostats.html">设备计数定义</a> · <a href="https://docs.kernel.org/core-api/tracepoint.html#block-io">块层错误与完成事件</a></p>
+    </article>
+  </div>
+  <p>如果要继续区分缓存影响，可为指定进程增加文件读调用耗时、返回字节数和按文件的 <code>NO_BIO%</code>。需要字节命中率时，再为支持的内核版本跟踪文件页缓存查询，按实际返回字节区分首次查询已就绪的部分；<code>mmap</code> 缺页和直接 I/O 各自统计。<a href="https://docs.kernel.org/core-api/mm-api.html">Linux 页缓存接口</a></p>
+</section>
+<section id="validation">
+  <h2>开发顺序与验证</h2>
+  <ol>
+    <li><strong>先确认采集完整性。</strong> 修正明细模式写入类型并检查返回值。加上探针可用性、配对覆盖率、map 写入失败和 ring buffer 丢失计数。输出增加版本化 JSONL，保留时间窗、设备号与指标单位，便于和应用日志对齐。</li>
+    <li><strong>验证进程归因和 Q→D。</strong> 两个进程同时跑只读负载，对照各自读量、设备 <code>stat</code> 和 cgroup <code>io.stat</code>。用相同块大小和线程配置分档加并发，比较 IOPS、应用 P99、Q→D P99 和 per-hctx 负载。</li>
+    <li><strong>验证写回和同步延迟。</strong> 用普通缓冲写和定期 <code>fsync</code> 的负载对照，确认返回延迟、后台 writeback 和 FLUSH 指标的事件顺序，再在需要的文件系统上加路径关联。</li>
+    <li><strong>保留旧内核兼容验证。</strong> 覆盖 Linux 5.10 与较新内核上的加载、短时实际 I/O、直发、拆分、重排和清理。按采集功能启用探针和有界 map，测量开启前后的应用吞吐与尾延迟。</li>
+  </ol>
+</section>
+<footer>当前实现的操作入口和示例另见 <a href="README.md">disk README</a>。</footer>
+</main>
+</body>
+</html>

@@ -15,6 +15,8 @@ char LICENSE[] SEC("license") = "GPL";
 
 /* 1 = 跟踪所有设备；0 = 只跟踪 dev_filter 白名单 */
 volatile const __u8 filter_all = 1;
+volatile const bool extended = false;
+volatile const __u32 fua_mask = 0;
 volatile const __u32 direct_open_flag = 0; /* 用户态按本机 O_DIRECT 传入 */
 
 struct {
@@ -72,6 +74,7 @@ struct {
 
 /* 按 bio 对象关联，扇区和长度在 remap/merge/split 中可能变化。 */
 struct bio_ts {
+	struct disk_actor actor;
 	__u64 t_v;
 	__u64 t_q;
 	__u64 t_a; /* remap 时刻 */
@@ -86,6 +89,10 @@ struct {
 
 /* 请求生命周期状态，按 request 指针（内核对象地址）跟踪 */
 struct rq_info {
+	struct disk_actor actor;
+	__u64 first_d;
+	__u32 first_bytes;
+	__u32 hwq;
 	__u64 t_v; /* V：VFS 读写入口时刻（无则 0） */
 	__u64 t_q; /* Q：bio 入块层时刻 */
 	__u64 t_a; /* A：block_bio_remap 时刻 */
@@ -106,6 +113,7 @@ struct {
 struct queue_owner {
 	__u32 dev;
 	__u32 rw;
+	__u32 hwq;
 };
 
 /* 每个状态单独登记，只有删除成功的结束路径才扣减。 */
@@ -133,6 +141,66 @@ struct {
 	__type(key, __u32); /* dev_t */
 	__type(value, struct hists);
 } hists SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_DISK_DETAILS);
+	__type(key, struct disk_detail_key);
+	__type(value, struct disk_detail_stat);
+} disk_details SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct disk_detail_health);
+} disk_health SEC(".maps");
+
+struct sync_stamp {
+	struct disk_detail_key key;
+	__u64 start;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64); /* pid_tgid */
+	__type(value, struct sync_stamp);
+} sync_calls SEC(".maps");
+
+static const struct disk_detail_stat empty_detail = {};
+
+static __always_inline struct disk_detail_health *detail_health(void)
+{
+	__u32 zero = 0;
+
+	return bpf_map_lookup_elem(&disk_health, &zero);
+}
+
+static __always_inline struct disk_detail_stat *
+get_detail(const struct disk_detail_key *key)
+{
+	struct disk_detail_stat *stat = bpf_map_lookup_elem(&disk_details, key);
+
+	if (!stat) {
+		bpf_map_update_elem(&disk_details, key, &empty_detail, BPF_NOEXIST);
+		stat = bpf_map_lookup_elem(&disk_details, key);
+		if (!stat) {
+			struct disk_detail_health *health = detail_health();
+
+			if (health)
+				__sync_fetch_and_add(&health->dropped, 1);
+		}
+	}
+	return stat;
+}
+
+static __always_inline void read_actor(struct disk_actor *actor)
+{
+	actor->pid = bpf_get_current_pid_tgid() >> 32;
+	actor->cgroup = bpf_get_current_cgroup_id();
+	bpf_get_current_comm(actor->comm, sizeof(actor->comm));
+}
 
 /* 直方图太大，不能在 BPF 栈上构造初值。 */
 static const struct hists empty_hist = {};
@@ -213,6 +281,57 @@ static __always_inline __u32 log2_u64(__u64 v)
 	return b;
 }
 
+static __noinline int detail_sample(const struct disk_detail_key *key,
+				   __u64 ns, __u64 bytes, __u32 error)
+{
+	struct disk_detail_stat *stat = get_detail(key);
+
+	if (!stat)
+		return 0;
+	__sync_fetch_and_add(&stat->count, 1);
+	__sync_fetch_and_add(&stat->bytes, bytes);
+	__sync_fetch_and_add(&stat->ns, ns);
+	if (error)
+		__sync_fetch_and_add(&stat->errors, 1);
+	__sync_fetch_and_add(&stat->bucket[log2_u64(ns) & (N_BUCKETS - 1)], 1);
+	return 0;
+}
+
+enum hwq_event {
+	HWQ_DISPATCH,
+	HWQ_RETIRE,
+	HWQ_REQUEUE,
+	HWQ_DRIVER_WAIT,
+	HWQ_SCHED_WAIT,
+};
+
+__noinline int hwq_event(__u32 dev, __u32 hwq, __u32 event)
+{
+	struct disk_detail_key key = { .dev = dev, .hwq = hwq, .kind = DISK_HWQ };
+	struct disk_detail_stat *stat = get_detail(&key);
+
+	if (!stat)
+		return 0;
+	switch (event) {
+	case HWQ_DISPATCH:
+		__sync_fetch_and_add(&stat->dispatches, 1);
+		break;
+	case HWQ_REQUEUE:
+		__sync_fetch_and_add(&stat->requeues, 1);
+		/* fall through */
+	case HWQ_RETIRE:
+		__sync_fetch_and_add(&stat->retired, 1);
+		break;
+	case HWQ_DRIVER_WAIT:
+		__sync_fetch_and_add(&stat->driver_wait, 1);
+		break;
+	case HWQ_SCHED_WAIT:
+		__sync_fetch_and_add(&stat->sched_wait, 1);
+		break;
+	}
+	return 0;
+}
+
 /* 全局 BPF 子程序由 verifier 独立校验，避免各阶段的分桶分支叠加。
  * 参数范围须在子程序内检查。stage 用 64 位，让 5.10 verifier 能将
  * 检查得到的上界用于后续的 map 偏移计算。 */
@@ -263,6 +382,10 @@ struct request___disk {
 	struct gendisk *rq_disk;
 } __attribute__((preserve_access_index));
 
+struct request_queue___disk {
+	struct gendisk *disk;
+} __attribute__((preserve_access_index));
+
 static __always_inline __u32 dev_of_bdev(struct block_device *bdev)
 {
 	return (__u32)BPF_CORE_READ(bdev, bd_dev);
@@ -288,6 +411,15 @@ static __always_inline __u32 dev_of_bio(struct bio *bio)
 	return dev_of_disk(BPF_CORE_READ(disk_bio, bi_disk));
 }
 
+static __always_inline __u32 dev_of_queue(struct request_queue *q)
+{
+	struct request_queue___disk *queue = (void *)q;
+
+	if (bpf_core_field_exists(queue->disk))
+		return dev_of_disk(BPF_CORE_READ(queue, disk));
+	return 0;
+}
+
 static __always_inline __u32 dev_of_rq(struct request *rq)
 {
 	struct request___bdev *bdev_rq = (void *)rq;
@@ -295,8 +427,13 @@ static __always_inline __u32 dev_of_rq(struct request *rq)
 	struct bio___bdev *bio = 0;
 
 	/* 两种布局都有 request.part，旧布局的 part 指向 hd_struct。 */
-	if (bpf_core_field_exists(bio->bi_bdev))
-		return dev_of_bdev(BPF_CORE_READ(bdev_rq, part));
+	if (bpf_core_field_exists(bio->bi_bdev)) {
+		__u32 dev = dev_of_bdev(BPF_CORE_READ(bdev_rq, part));
+
+		if (dev)
+			return dev;
+		return dev_of_queue(BPF_CORE_READ(rq, q));
+	}
 
 	return dev_of_disk(BPF_CORE_READ(disk_rq, rq_disk));
 }
@@ -356,16 +493,25 @@ static __always_inline int vfs_read_return(long ret, enum vfs_probe_id probe)
 }
 
 /* 清理漏过 kretprobe 的时间戳，避免跨 syscall 或线程生命周期关联。 */
+static __always_inline int clear_task_stamps(void)
+{
+	__u64 task = bpf_get_current_pid_tgid();
+
+	if (extended && bpf_map_lookup_elem(&sync_calls, &task))
+		bpf_map_delete_elem(&sync_calls, &task);
+	return clear_vfs_stamp();
+}
+
 SEC("raw_tracepoint/sys_exit")
 int BPF_PROG(raw_vfs_sys_exit)
 {
-	return clear_vfs_stamp();
+	return clear_task_stamps();
 }
 
 SEC("raw_tracepoint/sched_process_exit")
 int BPF_PROG(raw_vfs_task_exit)
 {
-	return clear_vfs_stamp();
+	return clear_task_stamps();
 }
 
 /* 嵌套时取最近入口；任一返回都清理，避免残留未配对的内层记录。 */
@@ -407,6 +553,8 @@ static __always_inline int record_bio_queue(struct bio *bio)
 	if (!dev_allowed(dev_of_bio(bio)))
 		return 0;
 	t.t_q = bpf_ktime_get_ns();
+	if (extended)
+		read_actor(&t.actor);
 	/* 某些下层 bio 在提交前已经触发 remap。 */
 	prev = bpf_map_lookup_elem(&bio_ts, &key);
 	if (prev)
@@ -515,6 +663,8 @@ static __always_inline void link_bio(struct rq_info *info, struct request *rq,
 	if (!info->t_q) {
 		info->t_v = t->t_v;
 		info->t_q = t->t_q;
+		if (extended)
+			info->actor = t->actor;
 	}
 	if (!info->t_a)
 		info->t_a = t->t_a;
@@ -527,7 +677,7 @@ static __always_inline struct rq_info *get_rq(struct request *rq)
 {
 	__u64 key = (__u64)rq;
 	struct rq_info *info = bpf_map_lookup_elem(&rq_map, &key);
-	struct rq_info new = {};
+	struct rq_info new = { .hwq = DISK_HCTX_UNKNOWN };
 
 	if (info)
 		return info;
@@ -555,6 +705,7 @@ enter_queue(__u64 key, const struct rq_info *info, bool dispatched)
 	struct queue_owner owner = {
 		.dev = info->dev,
 		.rw = info->rw,
+		.hwq = info->hwq,
 	};
 	void *requests = dispatched ? (void *)&active_requests : (void *)&waiting_requests;
 	struct queue_counts *counts = bpf_map_lookup_elem(&queues, &owner.dev);
@@ -577,23 +728,28 @@ enter_queue(__u64 key, const struct rq_info *info, bool dispatched)
 		__sync_fetch_and_add(n, -1);
 		return 0;
 	}
+	if (extended && dispatched && owner.hwq != DISK_HCTX_UNKNOWN)
+		hwq_event(owner.dev, owner.hwq, HWQ_DISPATCH);
 	return counts;
 }
 
-static __always_inline void leave_queue(__u64 key, bool dispatched)
+static __always_inline void leave_queue(__u64 key, bool dispatched, bool requeue)
 {
 	void *requests = dispatched ? (void *)&active_requests : (void *)&waiting_requests;
 	struct queue_owner *owner = bpf_map_lookup_elem(requests, &key);
 	struct queue_counts *counts;
-	__u32 dev, rw;
+	__u32 dev, rw, hwq;
 	__s64 *n;
 
 	if (!owner)
 		return;
 	dev = owner->dev;
 	rw = owner->rw;
+	hwq = owner->hwq;
 	if (bpf_map_delete_elem(requests, &key))
 		return;
+	if (extended && dispatched && hwq != DISK_HCTX_UNKNOWN)
+		hwq_event(dev, hwq, requeue ? HWQ_REQUEUE : HWQ_RETIRE);
 	counts = bpf_map_lookup_elem(&queues, &dev);
 	if (!counts)
 		return;
@@ -675,9 +831,27 @@ int BPF_KPROBE(kp_blk_mq_start_request, struct request *rq)
 	if (!info)
 		return 0;
 	link_bio(info, rq, true);
-	leave_queue((__u64)rq, false);
-	if (!info->t_d)
+	leave_queue((__u64)rq, false, false);
+	if (!info->first_d) {
+		info->first_d = now;
+		if (extended) {
+			struct bio *head = BPF_CORE_READ(rq, bio);
+			struct bio *tail = BPF_CORE_READ(rq, biotail);
+
+			info->first_bytes = BPF_CORE_READ(rq, __data_len);
+			/* 多个 bio 可能来自不同任务，保留为未归因。 */
+			if (head != tail)
+				info->actor = (struct disk_actor){};
+		}
+	}
+	if (!info->t_d) {
+		if (extended) {
+			struct blk_mq_hw_ctx *hctx = BPF_CORE_READ(rq, mq_hctx);
+
+			info->hwq = hctx ? BPF_CORE_READ(hctx, queue_num) : DISK_HCTX_UNKNOWN;
+		}
 		start_inflight((__u64)rq, info);
+	}
 	info->t_d = now;
 	return 0;
 }
@@ -687,7 +861,7 @@ static __always_inline int record_requeue(struct request *rq)
 	__u64 key = (__u64)rq;
 	struct rq_info *info = get_rq(rq);
 
-	leave_queue(key, true);
+	leave_queue(key, true, true);
 	if (info) {
 		info->t_d = 0;
 		info->t_s = 0;
@@ -732,8 +906,53 @@ DEF_S_PROBE(scsi_queue_rq)
 DEF_S_PROBE(virtio_queue_rq)
 DEF_S_PROBE(loop_queue_rq)
 
+SEC("raw_tracepoint/block_rq_tag_wait")
+int BPF_PROG(raw_block_rq_tag_wait, struct request_queue *q,
+	     struct blk_mq_hw_ctx *hctx, bool is_sched_tag)
+{
+	__u32 dev = dev_of_queue(q);
+
+	if (hctx && dev && dev_allowed(dev))
+		hwq_event(dev, BPF_CORE_READ(hctx, queue_num),
+			  is_sched_tag ? HWQ_SCHED_WAIT : HWQ_DRIVER_WAIT);
+	return 0;
+}
+
+static __noinline int record_detail_complete(struct request *rq,
+					     const struct rq_info *info,
+					     __u64 now, __u32 error)
+{
+	struct disk_detail_key key = { .dev = info->dev, .rw = info->rw };
+	__u64 ns;
+	__u32 flags = BPF_CORE_READ(rq, cmd_flags);
+
+	if (!info->t_d || now <= info->t_d)
+		return 0;
+	ns = now - info->t_d;
+	if ((flags & REQ_OP_MASK) == REQ_OP_FLUSH) {
+		key.kind = DISK_FLUSH;
+		detail_sample(&key, ns, 0, error);
+	} else if (flags & fua_mask) {
+		key.kind = DISK_FUA;
+		detail_sample(&key, ns, info->first_bytes, error);
+	}
+	if (info->rw == 0 || info->rw == 1) {
+		key.kind = DISK_ORIGIN;
+		key.actor = info->actor;
+		detail_sample(&key, ns, info->first_bytes, error);
+	}
+	if (info->hwq != DISK_HCTX_UNKNOWN) {
+		struct disk_detail_key hw = {
+			.dev = info->dev, .hwq = info->hwq, .kind = DISK_HWQ,
+		};
+
+		detail_sample(&hw, ns, info->first_bytes, error);
+	}
+	return 0;
+}
+
 /* C: 记录一次请求的最终完成。 */
-static __always_inline int record_complete(struct request *rq)
+static __always_inline int record_complete(struct request *rq, __u32 error)
 {
 	__u64 key = (__u64)rq, now;
 	struct rq_info *info = bpf_map_lookup_elem(&rq_map, &key);
@@ -741,10 +960,13 @@ static __always_inline int record_complete(struct request *rq)
 	if (!info)
 		return 0;
 	now = bpf_ktime_get_ns();
-	leave_queue(key, false);
-	leave_queue(key, true);
+	leave_queue(key, false, false);
+	leave_queue(key, true, false);
 
-	/* 一次算全 9 阶段耗时；0=该阶段不可用 */
+	if (extended)
+		record_detail_complete(rq, info, now, error);
+
+	/* 0 表示该阶段不可用。 */
 	{
 		__u64 d[N_STAGES] = {};
 		struct slow_evt *e;
@@ -758,6 +980,8 @@ static __always_inline int record_complete(struct request *rq)
 			d[STAGE_Q2I] = info->t_i - info->t_q;
 		if (info->t_i && info->t_a && info->t_i > info->t_a)
 			d[STAGE_A2I] = info->t_i - info->t_a;
+		if (info->t_q && info->first_d > info->t_q)
+			d[STAGE_Q2D] = info->first_d - info->t_q;
 		if (info->t_i && info->t_d > info->t_i)
 			d[STAGE_I2D] = info->t_d - info->t_i;
 		if (info->t_d && now > info->t_d)
@@ -846,13 +1070,13 @@ int BPF_PROG(raw_block_rq_complete, struct request *rq,
 {
 	if (nr_bytes < BPF_CORE_READ(rq, __data_len))
 		return 0;
-	return record_complete(rq);
+	return record_complete(rq, error);
 }
 
 SEC("kprobe/blk_mq_end_request")
-int BPF_KPROBE(kp_blk_mq_end_request, struct request *rq)
+int BPF_KPROBE(kp_blk_mq_end_request, struct request *rq, blk_status_t error)
 {
-	return record_complete(rq);
+	return record_complete(rq, error);
 }
 
 /* 已插入的请求可能被合并后释放，从而没有 C。 */
@@ -860,8 +1084,63 @@ SEC("kprobe/blk_mq_free_request")
 int BPF_KPROBE(kp_blk_mq_free_request, struct request *rq)
 {
 	__u64 key = (__u64)rq;
-	leave_queue(key, false);
-	leave_queue(key, true);
+	leave_queue(key, false, false);
+	leave_queue(key, true, false);
 	bpf_map_delete_elem(&rq_map, &key);
+	return 0;
+}
+
+SEC("kprobe/vfs_fsync_range")
+int BPF_KPROBE(kp_vfs_fsync_range, struct file *file, loff_t start, loff_t end,
+	       int datasync)
+{
+	__u64 task = bpf_get_current_pid_tgid();
+	struct inode *inode = BPF_CORE_READ(file, f_inode);
+	struct sync_stamp stamp = { .start = bpf_ktime_get_ns() };
+
+	stamp.key.kind = DISK_FSYNC;
+	stamp.key.dev = BPF_CORE_READ(inode, i_sb, s_dev);
+	stamp.key.inode = BPF_CORE_READ(inode, i_ino);
+	stamp.key.rw = datasync != 0;
+	read_actor(&stamp.key.actor);
+	bpf_map_update_elem(&sync_calls, &task, &stamp, BPF_ANY);
+	return 0;
+}
+
+SEC("kretprobe/vfs_fsync_range")
+int BPF_KRETPROBE(krp_vfs_fsync_range, long ret)
+{
+	__u64 task = bpf_get_current_pid_tgid();
+	struct sync_stamp *stamp = bpf_map_lookup_elem(&sync_calls, &task);
+
+	if (stamp) {
+		__u64 now = bpf_ktime_get_ns();
+		struct disk_detail_key key = stamp->key;
+		__u64 start = stamp->start;
+
+		bpf_map_delete_elem(&sync_calls, &task);
+		if (now > start)
+			detail_sample(&key, now - start, 0, ret < 0);
+	}
+	return 0;
+}
+
+SEC("raw_tracepoint/writeback_start")
+int BPF_PROG(raw_writeback_start)
+{
+	struct disk_detail_health *health = detail_health();
+
+	if (health)
+		__sync_fetch_and_add(&health->writeback_starts, 1);
+	return 0;
+}
+
+SEC("raw_tracepoint/writeback_pages_written")
+int BPF_PROG(raw_writeback_pages_written, long pages)
+{
+	struct disk_detail_health *health = detail_health();
+
+	if (health && pages > 0)
+		__sync_fetch_and_add(&health->writeback_pages, pages);
 	return 0;
 }
